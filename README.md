@@ -148,14 +148,11 @@ Abre **`http://localhost:8000`** en tu navegador. Cada cambio guardado en `src/`
 
 ## 🌐 Despliegue
 
-El proyecto es 100% estático y usa rutas relativas, por lo que funciona directamente en **GitHub Pages** o cualquier servidor de archivos estáticos:
+El despliegue en **GitHub Pages** está automatizado mediante GitHub Actions ([`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml)):
 
-1. Genera el bundle actualizado:
-   ```bash
-   npm run build
-   ```
-2. Sube los cambios a la rama `main`.
-3. En GitHub, entra a **Settings → Pages → Build and deployment**, elige **Deploy from a branch** → `main` → `/ (root)` y guarda.
+- Cada `push` a la rama `main` ejecuta automáticamente `npm ci`, `npm run typecheck` y `npm run build`.
+- Publica únicamente los archivos estáticos necesarios (`index.html`, `dist/bundle.js`, `assets/` y `LICENSES.txt`).
+- También puede lanzarse manualmente desde la pestaña **Actions → Deploy to GitHub Pages → Run workflow**.
 
 ---
 
