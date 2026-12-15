@@ -11,7 +11,11 @@ async function bootstrap(): Promise<void> {
   if (!canvas || !uiRoot) return;
 
   const settings = { ...DEFAULT_SETTINGS };
-  const lobby = { ...DEFAULT_LOBBY, rules: { ...DEFAULT_LOBBY.rules } };
+  const lobby = {
+    ...DEFAULT_LOBBY,
+    teamColors: { ...DEFAULT_LOBBY.teamColors },
+    rules: { ...DEFAULT_LOBBY.rules },
+  };
 
   const audio = new AudioManager(settings);
   const engine = new GameEngine(canvas, settings, lobby, audio);
@@ -20,11 +24,12 @@ async function bootstrap(): Promise<void> {
   void loadPreferences().then((prefs) => {
     Object.assign(engine.settings, prefs.settings);
     Object.assign(engine.lobby, prefs.lobby);
+    Object.assign(engine.lobby.teamColors, prefs.lobby.teamColors);
     Object.assign(engine.lobby.rules, prefs.lobby.rules);
     audio.updateSettings(engine.settings);
     engine.applyGraphicsQuality();
     engine.refreshLobbyPreview();
-    if (engine.screen === 'lobby' || engine.screen === 'settings') {
+    if (engine.screen === 'title' || engine.screen === 'lobby' || engine.screen === 'settings') {
       ui.renderScreen(engine.screen);
     }
   });
@@ -79,6 +84,7 @@ async function bootstrap(): Promise<void> {
     timer.update(time);
     const dt = Math.min(0.05, timer.getDelta());
     engine.step(dt);
+    ui.updateGamepadNav(dt);
     engine.render();
   };
   requestAnimationFrame(loop);

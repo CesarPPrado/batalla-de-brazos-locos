@@ -1,11 +1,29 @@
 export type ScreenState =
   | 'title'
   | 'lobby'
+  | 'team_select'
   | 'settings'
   | 'controls'
   | 'playing'
   | 'paused'
   | 'results';
+
+export type LobbyTab = 'mode' | 'arena' | 'rules' | 'character';
+
+export interface TeamCaptainSlot {
+  team: 1 | 2;
+  label: string;
+  isHuman: boolean;
+  color: PlayerColorId | null;
+  confirmed: boolean;
+}
+
+export interface TeamDraftState {
+  active: boolean;
+  timeRemaining: number;
+  maxTime: number;
+  captains: TeamCaptainSlot[];
+}
 
 export type GameMode = 'ffa' | 'teams' | 'practice' | 'local' | 'tutorial';
 
@@ -57,6 +75,7 @@ export interface Settings {
   musicVolume: number;
   sfxVolume: number;
   graphicsQuality: GraphicsQuality;
+  permissionsAccepted: boolean;
 }
 
 export interface LobbyConfig {
@@ -65,6 +84,7 @@ export interface LobbyConfig {
   playerColor: PlayerColorId;
   playerSuit: SuitId;
   teamSize: number; // 1..5 for teams mode
+  teamColors: { team1: PlayerColorId; team2: PlayerColorId };
   botDifficulty: BotDifficulty;
   localPlayerCount: number; // 2..4
   rules: CombatRules;

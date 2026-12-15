@@ -106,15 +106,45 @@ const texLoader = new THREE.TextureLoader();
 const texCache = new Map<string, THREE.Texture>();
 let cachedCrateModel: THREE.Group | null = null;
 
+const ARENA_TEXTURE_SPECS: [string, number, number][] = [
+  ['assets/textures/space_floor.png', 6, 6],
+  ['assets/textures/bamboo_wood.png', 5, 5],
+  ['assets/textures/toy_blocks.png', 6, 6],
+  ['assets/textures/volcano_rock.png', 4, 4],
+];
+
 export async function preloadArenaAssets(): Promise<void> {
+  const tasks: Promise<unknown>[] = [];
   if (!cachedCrateModel) {
-    try {
-      const gltf = await new GLTFLoader().loadAsync('assets/models/crate.glb');
-      cachedCrateModel = gltf.scene;
-    } catch {
-      cachedCrateModel = null;
+    tasks.push(
+      new GLTFLoader()
+        .loadAsync('assets/models/crate.glb')
+        .then((gltf) => {
+          cachedCrateModel = gltf.scene;
+        })
+        .catch(() => {
+          cachedCrateModel = null;
+        })
+    );
+  }
+  for (const [path, rx, ry] of ARENA_TEXTURE_SPECS) {
+    const key = `${path}:${rx}:${ry}`;
+    if (!texCache.has(key)) {
+      tasks.push(
+        texLoader
+          .loadAsync(path)
+          .then((tex) => {
+            tex.colorSpace = THREE.SRGBColorSpace;
+            tex.wrapS = THREE.RepeatWrapping;
+            tex.wrapT = THREE.RepeatWrapping;
+            tex.repeat.set(rx, ry);
+            texCache.set(key, tex);
+          })
+          .catch(() => {})
+      );
     }
   }
+  await Promise.all(tasks);
 }
 
 function loadRepeatTexture(path: string, repeatX: number, repeatY: number): THREE.Texture {

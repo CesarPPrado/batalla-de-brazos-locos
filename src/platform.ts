@@ -10,6 +10,7 @@ export const DEFAULT_SETTINGS: Settings = {
   musicVolume: 0.55,
   sfxVolume: 0.9,
   graphicsQuality: 'medium',
+  permissionsAccepted: false,
 };
 
 export const DEFAULT_LOBBY: LobbyConfig = {
@@ -18,6 +19,7 @@ export const DEFAULT_LOBBY: LobbyConfig = {
   playerColor: 'red',
   playerSuit: 'base',
   teamSize: 3,
+  teamColors: { team1: 'blue', team2: 'orange' },
   botDifficulty: 'soldado',
   localPlayerCount: 2,
   rules: {
@@ -76,6 +78,10 @@ export async function loadPreferences(): Promise<{ settings: Settings; lobby: Lo
     lobby: {
       ...DEFAULT_LOBBY,
       ...savedLobby,
+      teamColors: {
+        ...DEFAULT_LOBBY.teamColors,
+        ...(savedLobby.teamColors ?? {}),
+      },
       rules: {
         ...DEFAULT_LOBBY.rules,
         ...savedRules,

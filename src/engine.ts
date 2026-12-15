@@ -15,6 +15,7 @@ import {
   ScreenState,
   Settings,
   SuitId,
+  TeamDraftState,
   WeaponDef,
 } from './types';
 
@@ -76,6 +77,7 @@ interface FighterEntity {
   isDead: boolean;
   deathPos: THREE.Vector3;
   autoRespawnTimer: number;
+  deathGraceTimer: number;
 
   lastAttackerId: string | null;
   lastDamageTime: number;
@@ -160,8 +162,20 @@ export class GameEngine {
 
   private lobbyPreviewRig: GummyCharacterRig | null = null;
   public lobbyPreviewYaw = 0.25;
+  public lobbyShowCharacter3D = false;
+  public arenaPreviews: Partial<Record<ArenaId, string>> = {};
   private titleFighters: { rig: GummyCharacterRig; basePos: THREE.Vector3; phase: number; side: number }[] = [];
   private podiumRigs: GummyCharacterRig[] = [];
+
+  // Captain Team Color Draft state
+  public teamDraft: TeamDraftState = {
+    active: false,
+    timeRemaining: 0,
+    maxTime: 15,
+    captains: [],
+  };
+  private teamDraftBotTimer = 0;
+  private teamDraftEmitAccum = 0;
 
   private fighters: FighterEntity[] = [];
   private pickups: WorldPickup[] = [];
@@ -187,6 +201,7 @@ export class GameEngine {
   // Callbacks
   public onScreenChange?: (screen: ScreenState) => void;
   public onHudUpdate?: (hud: HudSnapshot) => void;
+  public onTeamDraftUpdate?: (draft: TeamDraftState) => void;
 
   private hudEmitAccum = 0;
   private lastResultsStats: FighterStats[] = [];
@@ -239,9 +254,97 @@ export class GameEngine {
 
   public async init(): Promise<void> {
     await Promise.all([preloadCharacterModel(), preloadArenaAssets()]);
+    this.generateArenaPreviews();
     this.setupTitleScene();
     this.setupLobbyPreviewScene();
     this.setScreen('title');
+  }
+
+  private generateArenaPreviews(): void {
+    const width = 480;
+    const height = 270;
+    let rt: THREE.WebGLRenderTarget | null = null;
+    try {
+      rt = new THREE.WebGLRenderTarget(width, height, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        type: THREE.UnsignedByteType,
+      });
+      const prevTarget = this.renderer.getRenderTarget();
+      const prevShadow = this.renderer.shadowMap.enabled;
+      this.renderer.shadowMap.enabled = false;
+
+      const cam = new THREE.PerspectiveCamera(48, width / height, 0.2, 220);
+      const angles: Record<ArenaId, { pos: [number, number, number]; look: [number, number, number] }> = {
+        space: { pos: [21, 13.5, 24], look: [0, 0.8, 0] },
+        dojo: { pos: [21, 12.5, 23], look: [0, 1.4, 0] },
+        blocks: { pos: [23, 14.5, 24], look: [0, 1.8, 0] },
+        volcano: { pos: [22, 13, 24], look: [0, 0.4, 0] },
+      };
+
+      const pixels = new Uint8Array(width * height * 4);
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+
+      const srgbLut = new Uint8Array(256);
+      for (let i = 0; i < 256; i++) {
+        const lin = i / 255;
+        const mapped = lin <= 0.0031308 ? lin * 12.92 : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055;
+        srgbLut[i] = Math.max(0, Math.min(255, Math.round(mapped * 255)));
+      }
+
+      for (const meta of ARENAS) {
+        const tempScene = new THREE.Scene();
+        tempScene.background = new THREE.Color(meta.skyColor);
+        tempScene.fog = new THREE.Fog(meta.fogColor, 36, 125);
+        tempScene.add(new THREE.HemisphereLight(0xf3f8ff, 0x3b3060, 1.45));
+        const dir = new THREE.DirectionalLight(0xfff7e6, 2.0);
+        dir.position.set(18, 30, 16);
+        tempScene.add(dir);
+
+        const built = buildArena(meta.id);
+        tempScene.add(built.group);
+
+        const a = angles[meta.id];
+        cam.position.set(a.pos[0], a.pos[1], a.pos[2]);
+        cam.lookAt(a.look[0], a.look[1], a.look[2]);
+
+        this.renderer.setRenderTarget(rt);
+        this.renderer.setViewport(0, 0, width, height);
+        this.renderer.setScissorTest(false);
+        this.renderer.clear();
+        this.renderer.render(tempScene, cam);
+
+        if (ctx) {
+          this.renderer.readRenderTargetPixels(rt, 0, 0, width, height, pixels);
+          const img = ctx.createImageData(width, height);
+          const dst = img.data;
+          for (let y = 0; y < height; y++) {
+            const srcRow = (height - 1 - y) * width * 4;
+            const dstRow = y * width * 4;
+            for (let x = 0; x < width * 4; x += 4) {
+              dst[dstRow + x] = srgbLut[pixels[srcRow + x]];
+              dst[dstRow + x + 1] = srgbLut[pixels[srcRow + x + 1]];
+              dst[dstRow + x + 2] = srgbLut[pixels[srcRow + x + 2]];
+              dst[dstRow + x + 3] = 255;
+            }
+          }
+          ctx.putImageData(img, 0, 0);
+          this.arenaPreviews[meta.id] = canvas.toDataURL('image/jpeg', 0.88);
+        }
+      }
+
+      this.renderer.setRenderTarget(prevTarget);
+      this.renderer.shadowMap.enabled = prevShadow;
+      this.resize();
+    } catch {
+      // Fallback: CSS gradient cards will still render cleanly
+    } finally {
+      rt?.dispose();
+    }
   }
 
   public applyGraphicsQuality(): void {
@@ -290,11 +393,25 @@ export class GameEngine {
       this.keys.add(e.code);
 
       if (this.screen === 'playing' && !wasDown) {
+        if (e.code === 'KeyL' && this.lobby.mode !== 'local') {
+          this.togglePointerLock();
+          return;
+        }
         const p0 = this.getHumanPlayer(0);
         if (p0) {
-          if (p0.isKnockedOut) {
+          if (p0.isDead) {
+            if (
+              e.code === 'Space' &&
+              p0.deathGraceTimer <= 0 &&
+              p0.lives > 0 &&
+              this.lobby.rules.respawnMode === 'manual'
+            ) {
+              e.preventDefault();
+              this.manualRevivePlayer(0);
+            }
+          } else if (p0.isKnockedOut) {
             this.handleKnockoutMash(p0);
-          } else if (!p0.isDead) {
+          } else {
             if (e.code === 'KeyE') this.tryPickupWeapon(p0);
             if (e.code === 'KeyG') this.tryThrowWeapon(p0);
             if (e.code === 'KeyJ') this.triggerPrimaryAttack(p0);
@@ -346,7 +463,8 @@ export class GameEngine {
       }
     });
 
-    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    // Prevent native browser right-click menu across the entire game viewport (canvas + overlays)
+    window.addEventListener('contextmenu', (e) => e.preventDefault());
 
     window.addEventListener('mousemove', (e) => {
       if (this.screen !== 'playing' || !this.pointerLocked) return;
@@ -363,7 +481,10 @@ export class GameEngine {
 
   public requestPointerLock(): void {
     try {
-      this.canvas.requestPointerLock?.();
+      const res = this.canvas.requestPointerLock?.() as unknown as Promise<void> | undefined;
+      if (res && typeof res.catch === 'function') {
+        void res.catch(() => {});
+      }
     } catch {
       // Ignore pointer lock rejection in headless/automated browsers
     }
@@ -377,6 +498,16 @@ export class GameEngine {
         // Ignore
       }
     }
+  }
+
+  public togglePointerLock(): void {
+    if (this.lobby.mode === 'local') return;
+    if (this.pointerLocked || document.pointerLockElement === this.canvas) {
+      this.exitPointerLock();
+    } else {
+      this.requestPointerLock();
+    }
+    this.emitHud();
   }
 
   public applyLookDelta(f: FighterEntity, dx: number, dy: number, scale: number): void {
@@ -437,7 +568,16 @@ export class GameEngine {
   }
 
   public refreshLobbyPreview(): void {
-    this.lobbyPreviewRig?.applyAppearance(this.lobby.playerColor, this.lobby.playerSuit);
+    const previewColor = this.lobby.mode === 'teams' ? this.lobby.teamColors.team1 : this.lobby.playerColor;
+    this.lobbyPreviewRig?.applyAppearance(previewColor, this.lobby.playerSuit);
+  }
+
+  public setLobbyCharacterPreviewVisible(visible: boolean): void {
+    this.lobbyShowCharacter3D = visible;
+    this.lobbyPreviewGroup.visible = this.screen === 'lobby' && visible;
+    if (this.lobbyPreviewGroup.visible) {
+      this.refreshLobbyPreview();
+    }
   }
 
   public setScreen(next: ScreenState): void {
@@ -447,13 +587,16 @@ export class GameEngine {
       }
     }
     this.screen = next;
+    if (next !== 'team_select') {
+      this.teamDraft.active = false;
+    }
     if (next !== 'playing') {
       this.exitPointerLock();
       this.scoreboardOpen = false;
     }
 
     this.titleGroup.visible = next === 'title' || ((next === 'settings' || next === 'controls') && this.previousScreenBeforeModal === 'title');
-    this.lobbyPreviewGroup.visible = next === 'lobby';
+    this.lobbyPreviewGroup.visible = next === 'lobby' && this.lobbyShowCharacter3D;
     this.podiumGroup.visible = next === 'results';
     this.worldGroup.visible =
       next === 'playing' ||
@@ -463,9 +606,9 @@ export class GameEngine {
     if (this.titleGroup.visible) {
       this.scene.background = new THREE.Color(0x5aa9ff);
       this.scene.fog = new THREE.Fog(0x7cc4ff, 35, 120);
-    } else if (this.lobbyPreviewGroup.visible) {
-      this.scene.background = new THREE.Color(0x231942);
-      this.scene.fog = new THREE.Fog(0x231942, 14, 42);
+    } else if (next === 'lobby' || next === 'team_select') {
+      this.scene.background = new THREE.Color(0x1b1433);
+      this.scene.fog = new THREE.Fog(0x1b1433, 14, 42);
     } else if (this.podiumGroup.visible) {
       this.scene.background = new THREE.Color(0x1f295a);
       this.scene.fog = new THREE.Fog(0x1f295a, 18, 60);
@@ -476,6 +619,125 @@ export class GameEngine {
 
     this.onScreenChange?.(next);
     this.emitHud();
+  }
+
+  public startTeamColorDraft(): void {
+    this.teamDraft = {
+      active: true,
+      maxTime: 15,
+      timeRemaining: 15,
+      captains: [
+        { team: 1, label: 'Capitán Equipo 1 (Tú)', isHuman: true, color: null, confirmed: false },
+        { team: 2, label: 'Capitán Equipo 2 (Rivales)', isHuman: false, color: null, confirmed: false },
+      ],
+    };
+    this.teamDraftBotTimer = 2.6;
+    this.teamDraftEmitAccum = 0;
+    this.setScreen('team_select');
+  }
+
+  public isTeamColorTakenByOther(team: 1 | 2, color: PlayerColorId): boolean {
+    return this.teamDraft.captains.some((c) => c.team !== team && c.color === color);
+  }
+
+  public pickTeamCaptainColor(team: 1 | 2, color: PlayerColorId): boolean {
+    if (!this.teamDraft.active) return false;
+    if (this.isTeamColorTakenByOther(team, color)) return false;
+    const cap = this.teamDraft.captains.find((c) => c.team === team);
+    if (!cap) return false;
+    cap.color = color;
+    if (team === 1) this.lobby.teamColors.team1 = color;
+    if (team === 2) this.lobby.teamColors.team2 = color;
+    this.audio.playPickup();
+
+    // If human captain picked, let rival captain choose an available color shortly after
+    if (team === 1) {
+      const botCap = this.teamDraft.captains.find((c) => c.team === 2);
+      if (botCap && !botCap.color) {
+        this.teamDraftBotTimer = Math.min(this.teamDraftBotTimer, 0.75);
+      }
+    }
+    this.onTeamDraftUpdate?.(this.teamDraft);
+    return true;
+  }
+
+  public confirmTeamCaptainPick(team: 1 | 2): void {
+    if (!this.teamDraft.active) return;
+    const cap = this.teamDraft.captains.find((c) => c.team === team);
+    if (!cap) return;
+    if (!cap.color) {
+      const free = PLAYER_COLORS.map((c) => c.id).find((id) => !this.isTeamColorTakenByOther(team, id));
+      if (free) {
+        cap.color = free;
+        if (team === 1) this.lobby.teamColors.team1 = free;
+        if (team === 2) this.lobby.teamColors.team2 = free;
+      }
+    }
+    cap.confirmed = true;
+    // Immediately resolve any AI captain that hasn't picked yet
+    for (const other of this.teamDraft.captains) {
+      if (!other.isHuman) {
+        if (!other.color) {
+          const available = PLAYER_COLORS.map((c) => c.id).filter(
+            (id) => !this.isTeamColorTakenByOther(other.team, id)
+          );
+          const chosen = available[Math.floor(Math.random() * available.length)] ?? 'orange';
+          other.color = chosen;
+          if (other.team === 1) this.lobby.teamColors.team1 = chosen;
+          if (other.team === 2) this.lobby.teamColors.team2 = chosen;
+        }
+        other.confirmed = true;
+      }
+    }
+    if (this.teamDraft.captains.every((c) => c.confirmed)) {
+      this.finalizeTeamDraftAndStart();
+    } else {
+      this.onTeamDraftUpdate?.(this.teamDraft);
+    }
+  }
+
+  private finalizeTeamDraftAndStart(): void {
+    const cap1 = this.teamDraft.captains.find((c) => c.team === 1);
+    const cap2 = this.teamDraft.captains.find((c) => c.team === 2);
+    const allIds = PLAYER_COLORS.map((c) => c.id);
+    const c1 = cap1?.color ?? allIds[0];
+    const c2 = cap2?.color && cap2.color !== c1 ? cap2.color : (allIds.find((id) => id !== c1) ?? 'orange');
+    this.lobby.teamColors = { team1: c1, team2: c2 };
+    this.teamDraft.active = false;
+    this.startMatch('teams');
+  }
+
+  private updateTeamDraft(dt: number): void {
+    if (!this.teamDraft.active) return;
+    this.teamDraft.timeRemaining = Math.max(0, this.teamDraft.timeRemaining - dt);
+
+    // Bot captain picks automatically from remaining unlocked colors
+    const botCap = this.teamDraft.captains.find((c) => !c.isHuman);
+    if (botCap && !botCap.color) {
+      this.teamDraftBotTimer -= dt;
+      if (this.teamDraftBotTimer <= 0) {
+        const available = PLAYER_COLORS.map((c) => c.id).filter(
+          (id) => !this.isTeamColorTakenByOther(botCap.team, id)
+        );
+        const chosen = available[Math.floor(Math.random() * available.length)] ?? 'orange';
+        botCap.color = chosen;
+        botCap.confirmed = true;
+        if (botCap.team === 2) this.lobby.teamColors.team2 = chosen;
+        this.audio.playClick();
+        this.onTeamDraftUpdate?.(this.teamDraft);
+      }
+    }
+
+    if (this.teamDraft.timeRemaining <= 0) {
+      this.finalizeTeamDraftAndStart();
+      return;
+    }
+
+    this.teamDraftEmitAccum += dt;
+    if (this.teamDraftEmitAccum >= 0.1) {
+      this.teamDraftEmitAccum = 0;
+      this.onTeamDraftUpdate?.(this.teamDraft);
+    }
   }
 
   public startMatch(overrideMode?: GameMode, overrideArena?: ArenaId): void {
@@ -595,6 +857,7 @@ export class GameEngine {
         isDead: false,
         deathPos: sp.clone(),
         autoRespawnTimer: 0,
+        deathGraceTimer: 0,
         lastAttackerId: null,
         lastDamageTime: 0,
         damageIndicatorAngle: null,
@@ -619,13 +882,21 @@ export class GameEngine {
       }
     } else if (mode === 'teams') {
       const teamSize = Math.max(1, Math.min(5, this.lobby.teamSize));
-      // Team 1 (Red/Blue) - Human is on Team 1
-      this.fighters.push(createFighter('Tú', true, 0, 1, this.lobby.playerColor, this.lobby.playerSuit, 0));
+      const t1Color = this.lobby.teamColors.team1;
+      const t2Color =
+        this.lobby.teamColors.team2 !== t1Color
+          ? this.lobby.teamColors.team2
+          : (colorOrder.find((c) => c !== t1Color) ?? 'orange');
+      this.lobby.teamColors = { team1: t1Color, team2: t2Color };
+
+      // Team 1: All players share Captain 1's chosen color (keeping their own suit/disguise)
+      this.fighters.push(createFighter('Tú', true, 0, 1, t1Color, this.lobby.playerSuit, 0));
       for (let i = 1; i < teamSize; i++) {
-        this.fighters.push(createFighter(`Aliado ${i}`, false, -1, 1, 'blue', suitOrder[i % suitOrder.length], i * 2));
+        this.fighters.push(createFighter(`Aliado ${i}`, false, -1, 1, t1Color, suitOrder[i % suitOrder.length], i * 2));
       }
+      // Team 2: All players share Captain 2's chosen color
       for (let i = 0; i < teamSize; i++) {
-        this.fighters.push(createFighter(`Rival ${i + 1}`, false, -1, 2, 'orange', suitOrder[(i + 2) % suitOrder.length], i * 2 + 1));
+        this.fighters.push(createFighter(`Rival ${i + 1}`, false, -1, 2, t2Color, suitOrder[(i + 2) % suitOrder.length], i * 2 + 1));
       }
     } else if (mode === 'tutorial') {
       this.fighters.push(createFighter('Tú', true, 0, 1, this.lobby.playerColor, this.lobby.playerSuit, 0));
@@ -701,12 +972,13 @@ export class GameEngine {
     }
   }
 
-  public manualRevivePlayer(): void {
-    const p0 = this.getHumanPlayer(0);
-    if (p0 && p0.isDead && p0.lives > 0) {
-      this.respawnFighter(p0);
+  public manualRevivePlayer(slot = 0): void {
+    const p = this.getHumanPlayer(slot);
+    if (p && p.isDead && p.lives > 0) {
+      this.respawnFighter(p);
       this.audio.playRevive();
-      if (this.lobby.mode !== 'local') this.requestPointerLock();
+      if (this.lobby.mode !== 'local' && slot === 0) this.requestPointerLock();
+      this.emitHud();
     }
   }
 
@@ -1273,9 +1545,12 @@ export class GameEngine {
     victim.lives = Math.max(0, victim.lives - 1);
     victim.deathPos.copy(victim.pos);
     victim.autoRespawnTimer = 2.6;
+    victim.deathGraceTimer = 0.35;
     if (victim.isHuman) {
       victim.rig.root.visible = true;
-      this.exitPointerLock();
+      if (this.lobby.mode !== 'local' && victim.localSlot === 0) {
+        this.exitPointerLock();
+      }
     }
 
     // Credit recent attacker if fell into void/lava
@@ -1321,7 +1596,9 @@ export class GameEngine {
       const t1Alive = this.fighters.some((f) => f.team === 1 && (f.lives > 0 || !f.isDead));
       const t2Alive = this.fighters.some((f) => f.team === 2 && (f.lives > 0 || !f.isDead));
       if (!t1Alive || !t2Alive) {
-        this.finishMatch(t1Alive ? '¡Equipo Azul / Aliados Gana!' : '¡Equipo Naranja Gana!');
+        const t1Name = getColorDef(this.lobby.teamColors.team1).name;
+        const t2Name = getColorDef(this.lobby.teamColors.team2).name;
+        this.finishMatch(t1Alive ? `¡Equipo ${t1Name} Gana!` : `¡Equipo ${t2Name} Gana!`);
       }
       return;
     }
@@ -1338,7 +1615,11 @@ export class GameEngine {
       const t1Lives = this.fighters.filter((f) => f.team === 1).reduce((s, f) => s + f.lives, 0);
       const t2Lives = this.fighters.filter((f) => f.team === 2).reduce((s, f) => s + f.lives, 0);
       if (t1Lives !== t2Lives) {
-        this.finishMatch(t1Lives > t2Lives ? '¡Equipo Aliado Gana por Vidas!' : '¡Equipo Rival Gana por Vidas!');
+        const t1Name = getColorDef(this.lobby.teamColors.team1).name;
+        const t2Name = getColorDef(this.lobby.teamColors.team2).name;
+        this.finishMatch(
+          t1Lives > t2Lives ? `¡Equipo ${t1Name} Gana por Vidas!` : `¡Equipo ${t2Name} Gana por Vidas!`
+        );
         return;
       }
     }
@@ -1464,7 +1745,9 @@ export class GameEngine {
       });
     }
 
-    if (this.screen === 'playing') {
+    if (this.screen === 'team_select') {
+      this.updateTeamDraft(clamped);
+    } else if (this.screen === 'playing') {
       this.updateGameplay(clamped);
     }
   }
@@ -1546,12 +1829,39 @@ export class GameEngine {
       f.camPunchRoll *= Math.exp(-dt * 14);
 
       if (f.isDead) {
+        if (f.deathGraceTimer > 0) f.deathGraceTimer = Math.max(0, f.deathGraceTimer - dt);
         f.rig.updateAnimation(dt, 0, {
           isRagdoll: true,
           isGrabbing: false,
           birdCount: 0,
           birdSpinBoost: 0,
         });
+        if (f.isHuman) {
+          const gp = gamepads[f.localSlot];
+          if (gp) {
+            const startBtn = Boolean(gp.buttons[9]?.pressed);
+            if (startBtn && !f.prevGpButtons[9]) this.pauseGame();
+            f.prevGpButtons[9] = startBtn;
+
+            const selectBtn = Boolean(gp.buttons[8]?.pressed);
+            if (selectBtn && !f.prevGpButtons[8] && f.localSlot === 0 && this.lobby.mode !== 'local') {
+              this.togglePointerLock();
+            }
+            f.prevGpButtons[8] = selectBtn;
+
+            const jumpBtn = Boolean(gp.buttons[0]?.pressed);
+            if (
+              jumpBtn &&
+              !f.prevGpButtons[0] &&
+              f.deathGraceTimer <= 0 &&
+              f.lives > 0 &&
+              this.lobby.rules.respawnMode === 'manual'
+            ) {
+              this.manualRevivePlayer(f.localSlot);
+            }
+            f.prevGpButtons[0] = jumpBtn;
+          }
+        }
         if (f.lives > 0 && (!f.isHuman || this.lobby.rules.respawnMode === 'auto')) {
           f.autoRespawnTimer -= dt;
           if (f.autoRespawnTimer <= 0) {
@@ -1789,6 +2099,16 @@ export class GameEngine {
       const startBtn = Boolean(gp.buttons[9]?.pressed);
       if (startBtn && !f.prevGpButtons[9]) this.pauseGame();
       f.prevGpButtons[9] = startBtn;
+
+      // Select / Back button (8) toggles mouse lock/unlock on PC
+      const selectBtn = Boolean(gp.buttons[8]?.pressed);
+      if (selectBtn && !f.prevGpButtons[8] && f.localSlot === 0 && this.lobby.mode !== 'local') {
+        this.togglePointerLock();
+      }
+      f.prevGpButtons[8] = selectBtn;
+
+      // Track A button edge so holding jump across death does not instantly auto-revive
+      f.prevGpButtons[0] = Boolean(gp.buttons[0]?.pressed);
 
       // R2 trigger (7): Attack / Shoot
       const r2 = Boolean(gp.buttons[7]?.pressed);
@@ -2230,12 +2550,12 @@ export class GameEngine {
     if (this.lobbyPreviewGroup.visible) {
       this.renderer.setScissorTest(false);
       this.renderer.setViewport(0, 0, w, h);
-      const wide = w > 860;
+      const wide = w > 760;
       const aspect = w / h;
-      const dist = 4.6;
+      const dist = 4.3;
       const halfW = dist * Math.tan(THREE.MathUtils.degToRad(this.mainCamera.fov / 2)) * aspect;
-      this.lobbyPreviewGroup.position.set(wide ? -halfW * 0.62 : 0, wide ? 0.45 : 0.0, 0);
-      this.mainCamera.position.set(0, 1.3, dist);
+      this.lobbyPreviewGroup.position.set(wide ? -halfW * 0.48 : 0, wide ? -0.15 : 0.2, 0);
+      this.mainCamera.position.set(0, 1.15, dist);
       this.mainCamera.lookAt(0, 0.85, 0);
       this.renderer.render(this.scene, this.mainCamera);
       return;
@@ -2264,6 +2584,9 @@ export class GameEngine {
       this.renderer.setViewport(0, 0, w, h);
       const p0 = humans[0];
       if (p0 && p0.camera) {
+        const showThird = p0.isKnockedOut || p0.isDead;
+        p0.rig.root.visible = showThird;
+        if (p0.fpsArms) p0.fpsArms.root.visible = !showThird;
         this.positionPlayerCamera(p0, w / h);
         this.renderer.render(this.scene, p0.camera);
       } else {
@@ -2273,6 +2596,8 @@ export class GameEngine {
     }
 
     // Split-screen rendering (2, 3, or 4 players)
+    // Per-camera visibility ensures every player sees their OWN 1st-person arms
+    // and sees the FULL 3D gummy body (not floating arms!) of all other players.
     this.renderer.setScissorTest(true);
     const cols = 2;
     const rows = humans.length > 2 ? 2 : 1;
@@ -2281,6 +2606,14 @@ export class GameEngine {
 
     humans.forEach((p, idx) => {
       if (!p.camera) return;
+      for (const other of humans) {
+        const isSelf = other === p;
+        const showThird = other.isKnockedOut || other.isDead;
+        other.rig.root.visible = isSelf ? showThird : true;
+        if (other.fpsArms) {
+          other.fpsArms.root.visible = isSelf ? !showThird : false;
+        }
+      }
       const col = idx % cols;
       const row = Math.floor(idx / cols);
       const x = col * cellW;

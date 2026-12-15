@@ -285,15 +285,39 @@ var ARENAS = [
 var texLoader = new THREE.TextureLoader();
 var texCache = /* @__PURE__ */ new Map();
 var cachedCrateModel = null;
+var ARENA_TEXTURE_SPECS = [
+  ["assets/textures/space_floor.png", 6, 6],
+  ["assets/textures/bamboo_wood.png", 5, 5],
+  ["assets/textures/toy_blocks.png", 6, 6],
+  ["assets/textures/volcano_rock.png", 4, 4]
+];
 async function preloadArenaAssets() {
+  const tasks = [];
   if (!cachedCrateModel) {
-    try {
-      const gltf = await new GLTFLoader().loadAsync("assets/models/crate.glb");
-      cachedCrateModel = gltf.scene;
-    } catch {
-      cachedCrateModel = null;
+    tasks.push(
+      new GLTFLoader().loadAsync("assets/models/crate.glb").then((gltf) => {
+        cachedCrateModel = gltf.scene;
+      }).catch(() => {
+        cachedCrateModel = null;
+      })
+    );
+  }
+  for (const [path, rx, ry] of ARENA_TEXTURE_SPECS) {
+    const key = `${path}:${rx}:${ry}`;
+    if (!texCache.has(key)) {
+      tasks.push(
+        texLoader.loadAsync(path).then((tex) => {
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.wrapS = THREE.RepeatWrapping;
+          tex.wrapT = THREE.RepeatWrapping;
+          tex.repeat.set(rx, ry);
+          texCache.set(key, tex);
+        }).catch(() => {
+        })
+      );
     }
   }
+  await Promise.all(tasks);
 }
 function loadRepeatTexture(path, repeatX, repeatY) {
   const key = `${path}:${repeatX}:${repeatY}`;
@@ -2315,8 +2339,19 @@ var GameEngine = class {
   worldGroup = new THREE4.Group();
   lobbyPreviewRig = null;
   lobbyPreviewYaw = 0.25;
+  lobbyShowCharacter3D = false;
+  arenaPreviews = {};
   titleFighters = [];
   podiumRigs = [];
+  // Captain Team Color Draft state
+  teamDraft = {
+    active: false,
+    timeRemaining: 0,
+    maxTime: 15,
+    captains: []
+  };
+  teamDraftBotTimer = 0;
+  teamDraftEmitAccum = 0;
   fighters = [];
   pickups = [];
   projectiles = [];
@@ -2338,6 +2373,7 @@ var GameEngine = class {
   // Callbacks
   onScreenChange;
   onHudUpdate;
+  onTeamDraftUpdate;
   hudEmitAccum = 0;
   lastResultsStats = [];
   winnerText = "";
@@ -2380,9 +2416,86 @@ var GameEngine = class {
   }
   async init() {
     await Promise.all([preloadCharacterModel(), preloadArenaAssets()]);
+    this.generateArenaPreviews();
     this.setupTitleScene();
     this.setupLobbyPreviewScene();
     this.setScreen("title");
+  }
+  generateArenaPreviews() {
+    const width = 480;
+    const height = 270;
+    let rt = null;
+    try {
+      rt = new THREE4.WebGLRenderTarget(width, height, {
+        minFilter: THREE4.LinearFilter,
+        magFilter: THREE4.LinearFilter,
+        format: THREE4.RGBAFormat,
+        type: THREE4.UnsignedByteType
+      });
+      const prevTarget = this.renderer.getRenderTarget();
+      const prevShadow = this.renderer.shadowMap.enabled;
+      this.renderer.shadowMap.enabled = false;
+      const cam = new THREE4.PerspectiveCamera(48, width / height, 0.2, 220);
+      const angles = {
+        space: { pos: [21, 13.5, 24], look: [0, 0.8, 0] },
+        dojo: { pos: [21, 12.5, 23], look: [0, 1.4, 0] },
+        blocks: { pos: [23, 14.5, 24], look: [0, 1.8, 0] },
+        volcano: { pos: [22, 13, 24], look: [0, 0.4, 0] }
+      };
+      const pixels = new Uint8Array(width * height * 4);
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      const srgbLut = new Uint8Array(256);
+      for (let i = 0; i < 256; i++) {
+        const lin = i / 255;
+        const mapped = lin <= 31308e-7 ? lin * 12.92 : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055;
+        srgbLut[i] = Math.max(0, Math.min(255, Math.round(mapped * 255)));
+      }
+      for (const meta of ARENAS) {
+        const tempScene = new THREE4.Scene();
+        tempScene.background = new THREE4.Color(meta.skyColor);
+        tempScene.fog = new THREE4.Fog(meta.fogColor, 36, 125);
+        tempScene.add(new THREE4.HemisphereLight(15988991, 3879008, 1.45));
+        const dir = new THREE4.DirectionalLight(16775142, 2);
+        dir.position.set(18, 30, 16);
+        tempScene.add(dir);
+        const built = buildArena(meta.id);
+        tempScene.add(built.group);
+        const a = angles[meta.id];
+        cam.position.set(a.pos[0], a.pos[1], a.pos[2]);
+        cam.lookAt(a.look[0], a.look[1], a.look[2]);
+        this.renderer.setRenderTarget(rt);
+        this.renderer.setViewport(0, 0, width, height);
+        this.renderer.setScissorTest(false);
+        this.renderer.clear();
+        this.renderer.render(tempScene, cam);
+        if (ctx) {
+          this.renderer.readRenderTargetPixels(rt, 0, 0, width, height, pixels);
+          const img = ctx.createImageData(width, height);
+          const dst = img.data;
+          for (let y = 0; y < height; y++) {
+            const srcRow = (height - 1 - y) * width * 4;
+            const dstRow = y * width * 4;
+            for (let x = 0; x < width * 4; x += 4) {
+              dst[dstRow + x] = srgbLut[pixels[srcRow + x]];
+              dst[dstRow + x + 1] = srgbLut[pixels[srcRow + x + 1]];
+              dst[dstRow + x + 2] = srgbLut[pixels[srcRow + x + 2]];
+              dst[dstRow + x + 3] = 255;
+            }
+          }
+          ctx.putImageData(img, 0, 0);
+          this.arenaPreviews[meta.id] = canvas.toDataURL("image/jpeg", 0.88);
+        }
+      }
+      this.renderer.setRenderTarget(prevTarget);
+      this.renderer.shadowMap.enabled = prevShadow;
+      this.resize();
+    } catch {
+    } finally {
+      rt?.dispose();
+    }
   }
   applyGraphicsQuality() {
     const q = this.settings.graphicsQuality;
@@ -2427,11 +2540,20 @@ var GameEngine = class {
       const wasDown = this.keys.has(e.code);
       this.keys.add(e.code);
       if (this.screen === "playing" && !wasDown) {
+        if (e.code === "KeyL" && this.lobby.mode !== "local") {
+          this.togglePointerLock();
+          return;
+        }
         const p0 = this.getHumanPlayer(0);
         if (p0) {
-          if (p0.isKnockedOut) {
+          if (p0.isDead) {
+            if (e.code === "Space" && p0.deathGraceTimer <= 0 && p0.lives > 0 && this.lobby.rules.respawnMode === "manual") {
+              e.preventDefault();
+              this.manualRevivePlayer(0);
+            }
+          } else if (p0.isKnockedOut) {
             this.handleKnockoutMash(p0);
-          } else if (!p0.isDead) {
+          } else {
             if (e.code === "KeyE") this.tryPickupWeapon(p0);
             if (e.code === "KeyG") this.tryThrowWeapon(p0);
             if (e.code === "KeyJ") this.triggerPrimaryAttack(p0);
@@ -2479,7 +2601,7 @@ var GameEngine = class {
         }
       }
     });
-    this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    window.addEventListener("contextmenu", (e) => e.preventDefault());
     window.addEventListener("mousemove", (e) => {
       if (this.screen !== "playing" || !this.pointerLocked) return;
       const p0 = this.getHumanPlayer(0);
@@ -2493,7 +2615,11 @@ var GameEngine = class {
   }
   requestPointerLock() {
     try {
-      this.canvas.requestPointerLock?.();
+      const res = this.canvas.requestPointerLock?.();
+      if (res && typeof res.catch === "function") {
+        void res.catch(() => {
+        });
+      }
     } catch {
     }
   }
@@ -2504,6 +2630,15 @@ var GameEngine = class {
       } catch {
       }
     }
+  }
+  togglePointerLock() {
+    if (this.lobby.mode === "local") return;
+    if (this.pointerLocked || document.pointerLockElement === this.canvas) {
+      this.exitPointerLock();
+    } else {
+      this.requestPointerLock();
+    }
+    this.emitHud();
   }
   applyLookDelta(f, dx, dy, scale) {
     f.yaw -= dx * scale;
@@ -2556,7 +2691,15 @@ var GameEngine = class {
     this.lobbyPreviewGroup.add(this.lobbyPreviewRig.root);
   }
   refreshLobbyPreview() {
-    this.lobbyPreviewRig?.applyAppearance(this.lobby.playerColor, this.lobby.playerSuit);
+    const previewColor = this.lobby.mode === "teams" ? this.lobby.teamColors.team1 : this.lobby.playerColor;
+    this.lobbyPreviewRig?.applyAppearance(previewColor, this.lobby.playerSuit);
+  }
+  setLobbyCharacterPreviewVisible(visible) {
+    this.lobbyShowCharacter3D = visible;
+    this.lobbyPreviewGroup.visible = this.screen === "lobby" && visible;
+    if (this.lobbyPreviewGroup.visible) {
+      this.refreshLobbyPreview();
+    }
   }
   setScreen(next) {
     if (next === "settings" || next === "controls") {
@@ -2565,20 +2708,23 @@ var GameEngine = class {
       }
     }
     this.screen = next;
+    if (next !== "team_select") {
+      this.teamDraft.active = false;
+    }
     if (next !== "playing") {
       this.exitPointerLock();
       this.scoreboardOpen = false;
     }
     this.titleGroup.visible = next === "title" || (next === "settings" || next === "controls") && this.previousScreenBeforeModal === "title";
-    this.lobbyPreviewGroup.visible = next === "lobby";
+    this.lobbyPreviewGroup.visible = next === "lobby" && this.lobbyShowCharacter3D;
     this.podiumGroup.visible = next === "results";
     this.worldGroup.visible = next === "playing" || next === "paused" || (next === "settings" || next === "controls") && this.previousScreenBeforeModal === "paused";
     if (this.titleGroup.visible) {
       this.scene.background = new THREE4.Color(5941759);
       this.scene.fog = new THREE4.Fog(8176895, 35, 120);
-    } else if (this.lobbyPreviewGroup.visible) {
-      this.scene.background = new THREE4.Color(2300226);
-      this.scene.fog = new THREE4.Fog(2300226, 14, 42);
+    } else if (next === "lobby" || next === "team_select") {
+      this.scene.background = new THREE4.Color(1774643);
+      this.scene.fog = new THREE4.Fog(1774643, 14, 42);
     } else if (this.podiumGroup.visible) {
       this.scene.background = new THREE4.Color(2042202);
       this.scene.fog = new THREE4.Fog(2042202, 18, 60);
@@ -2588,6 +2734,112 @@ var GameEngine = class {
     }
     this.onScreenChange?.(next);
     this.emitHud();
+  }
+  startTeamColorDraft() {
+    this.teamDraft = {
+      active: true,
+      maxTime: 15,
+      timeRemaining: 15,
+      captains: [
+        { team: 1, label: "Capit\xE1n Equipo 1 (T\xFA)", isHuman: true, color: null, confirmed: false },
+        { team: 2, label: "Capit\xE1n Equipo 2 (Rivales)", isHuman: false, color: null, confirmed: false }
+      ]
+    };
+    this.teamDraftBotTimer = 2.6;
+    this.teamDraftEmitAccum = 0;
+    this.setScreen("team_select");
+  }
+  isTeamColorTakenByOther(team, color) {
+    return this.teamDraft.captains.some((c) => c.team !== team && c.color === color);
+  }
+  pickTeamCaptainColor(team, color) {
+    if (!this.teamDraft.active) return false;
+    if (this.isTeamColorTakenByOther(team, color)) return false;
+    const cap = this.teamDraft.captains.find((c) => c.team === team);
+    if (!cap) return false;
+    cap.color = color;
+    if (team === 1) this.lobby.teamColors.team1 = color;
+    if (team === 2) this.lobby.teamColors.team2 = color;
+    this.audio.playPickup();
+    if (team === 1) {
+      const botCap = this.teamDraft.captains.find((c) => c.team === 2);
+      if (botCap && !botCap.color) {
+        this.teamDraftBotTimer = Math.min(this.teamDraftBotTimer, 0.75);
+      }
+    }
+    this.onTeamDraftUpdate?.(this.teamDraft);
+    return true;
+  }
+  confirmTeamCaptainPick(team) {
+    if (!this.teamDraft.active) return;
+    const cap = this.teamDraft.captains.find((c) => c.team === team);
+    if (!cap) return;
+    if (!cap.color) {
+      const free = PLAYER_COLORS.map((c) => c.id).find((id) => !this.isTeamColorTakenByOther(team, id));
+      if (free) {
+        cap.color = free;
+        if (team === 1) this.lobby.teamColors.team1 = free;
+        if (team === 2) this.lobby.teamColors.team2 = free;
+      }
+    }
+    cap.confirmed = true;
+    for (const other of this.teamDraft.captains) {
+      if (!other.isHuman) {
+        if (!other.color) {
+          const available = PLAYER_COLORS.map((c) => c.id).filter(
+            (id) => !this.isTeamColorTakenByOther(other.team, id)
+          );
+          const chosen = available[Math.floor(Math.random() * available.length)] ?? "orange";
+          other.color = chosen;
+          if (other.team === 1) this.lobby.teamColors.team1 = chosen;
+          if (other.team === 2) this.lobby.teamColors.team2 = chosen;
+        }
+        other.confirmed = true;
+      }
+    }
+    if (this.teamDraft.captains.every((c) => c.confirmed)) {
+      this.finalizeTeamDraftAndStart();
+    } else {
+      this.onTeamDraftUpdate?.(this.teamDraft);
+    }
+  }
+  finalizeTeamDraftAndStart() {
+    const cap1 = this.teamDraft.captains.find((c) => c.team === 1);
+    const cap2 = this.teamDraft.captains.find((c) => c.team === 2);
+    const allIds = PLAYER_COLORS.map((c) => c.id);
+    const c1 = cap1?.color ?? allIds[0];
+    const c2 = cap2?.color && cap2.color !== c1 ? cap2.color : allIds.find((id) => id !== c1) ?? "orange";
+    this.lobby.teamColors = { team1: c1, team2: c2 };
+    this.teamDraft.active = false;
+    this.startMatch("teams");
+  }
+  updateTeamDraft(dt) {
+    if (!this.teamDraft.active) return;
+    this.teamDraft.timeRemaining = Math.max(0, this.teamDraft.timeRemaining - dt);
+    const botCap = this.teamDraft.captains.find((c) => !c.isHuman);
+    if (botCap && !botCap.color) {
+      this.teamDraftBotTimer -= dt;
+      if (this.teamDraftBotTimer <= 0) {
+        const available = PLAYER_COLORS.map((c) => c.id).filter(
+          (id) => !this.isTeamColorTakenByOther(botCap.team, id)
+        );
+        const chosen = available[Math.floor(Math.random() * available.length)] ?? "orange";
+        botCap.color = chosen;
+        botCap.confirmed = true;
+        if (botCap.team === 2) this.lobby.teamColors.team2 = chosen;
+        this.audio.playClick();
+        this.onTeamDraftUpdate?.(this.teamDraft);
+      }
+    }
+    if (this.teamDraft.timeRemaining <= 0) {
+      this.finalizeTeamDraftAndStart();
+      return;
+    }
+    this.teamDraftEmitAccum += dt;
+    if (this.teamDraftEmitAccum >= 0.1) {
+      this.teamDraftEmitAccum = 0;
+      this.onTeamDraftUpdate?.(this.teamDraft);
+    }
   }
   startMatch(overrideMode, overrideArena) {
     if (overrideMode) this.lobby.mode = overrideMode;
@@ -2685,6 +2937,7 @@ var GameEngine = class {
         isDead: false,
         deathPos: sp.clone(),
         autoRespawnTimer: 0,
+        deathGraceTimer: 0,
         lastAttackerId: null,
         lastDamageTime: 0,
         damageIndicatorAngle: null,
@@ -2708,12 +2961,15 @@ var GameEngine = class {
       }
     } else if (mode === "teams") {
       const teamSize = Math.max(1, Math.min(5, this.lobby.teamSize));
-      this.fighters.push(createFighter("T\xFA", true, 0, 1, this.lobby.playerColor, this.lobby.playerSuit, 0));
+      const t1Color = this.lobby.teamColors.team1;
+      const t2Color = this.lobby.teamColors.team2 !== t1Color ? this.lobby.teamColors.team2 : colorOrder.find((c) => c !== t1Color) ?? "orange";
+      this.lobby.teamColors = { team1: t1Color, team2: t2Color };
+      this.fighters.push(createFighter("T\xFA", true, 0, 1, t1Color, this.lobby.playerSuit, 0));
       for (let i = 1; i < teamSize; i++) {
-        this.fighters.push(createFighter(`Aliado ${i}`, false, -1, 1, "blue", suitOrder[i % suitOrder.length], i * 2));
+        this.fighters.push(createFighter(`Aliado ${i}`, false, -1, 1, t1Color, suitOrder[i % suitOrder.length], i * 2));
       }
       for (let i = 0; i < teamSize; i++) {
-        this.fighters.push(createFighter(`Rival ${i + 1}`, false, -1, 2, "orange", suitOrder[(i + 2) % suitOrder.length], i * 2 + 1));
+        this.fighters.push(createFighter(`Rival ${i + 1}`, false, -1, 2, t2Color, suitOrder[(i + 2) % suitOrder.length], i * 2 + 1));
       }
     } else if (mode === "tutorial") {
       this.fighters.push(createFighter("T\xFA", true, 0, 1, this.lobby.playerColor, this.lobby.playerSuit, 0));
@@ -2781,12 +3037,13 @@ var GameEngine = class {
       this.requestPointerLock();
     }
   }
-  manualRevivePlayer() {
-    const p0 = this.getHumanPlayer(0);
-    if (p0 && p0.isDead && p0.lives > 0) {
-      this.respawnFighter(p0);
+  manualRevivePlayer(slot = 0) {
+    const p = this.getHumanPlayer(slot);
+    if (p && p.isDead && p.lives > 0) {
+      this.respawnFighter(p);
       this.audio.playRevive();
-      if (this.lobby.mode !== "local") this.requestPointerLock();
+      if (this.lobby.mode !== "local" && slot === 0) this.requestPointerLock();
+      this.emitHud();
     }
   }
   triggerKnockoutTest() {
@@ -3237,9 +3494,12 @@ var GameEngine = class {
     victim.lives = Math.max(0, victim.lives - 1);
     victim.deathPos.copy(victim.pos);
     victim.autoRespawnTimer = 2.6;
+    victim.deathGraceTimer = 0.35;
     if (victim.isHuman) {
       victim.rig.root.visible = true;
-      this.exitPointerLock();
+      if (this.lobby.mode !== "local" && victim.localSlot === 0) {
+        this.exitPointerLock();
+      }
     }
     let credit = attacker;
     if (!credit && victim.lastAttackerId && this.elapsed - victim.lastDamageTime < 6) {
@@ -3279,7 +3539,9 @@ var GameEngine = class {
       const t1Alive = this.fighters.some((f) => f.team === 1 && (f.lives > 0 || !f.isDead));
       const t2Alive = this.fighters.some((f) => f.team === 2 && (f.lives > 0 || !f.isDead));
       if (!t1Alive || !t2Alive) {
-        this.finishMatch(t1Alive ? "\xA1Equipo Azul / Aliados Gana!" : "\xA1Equipo Naranja Gana!");
+        const t1Name = getColorDef(this.lobby.teamColors.team1).name;
+        const t2Name = getColorDef(this.lobby.teamColors.team2).name;
+        this.finishMatch(t1Alive ? `\xA1Equipo ${t1Name} Gana!` : `\xA1Equipo ${t2Name} Gana!`);
       }
       return;
     }
@@ -3294,7 +3556,11 @@ var GameEngine = class {
       const t1Lives = this.fighters.filter((f) => f.team === 1).reduce((s, f) => s + f.lives, 0);
       const t2Lives = this.fighters.filter((f) => f.team === 2).reduce((s, f) => s + f.lives, 0);
       if (t1Lives !== t2Lives) {
-        this.finishMatch(t1Lives > t2Lives ? "\xA1Equipo Aliado Gana por Vidas!" : "\xA1Equipo Rival Gana por Vidas!");
+        const t1Name = getColorDef(this.lobby.teamColors.team1).name;
+        const t2Name = getColorDef(this.lobby.teamColors.team2).name;
+        this.finishMatch(
+          t1Lives > t2Lives ? `\xA1Equipo ${t1Name} Gana por Vidas!` : `\xA1Equipo ${t2Name} Gana por Vidas!`
+        );
         return;
       }
     }
@@ -3405,7 +3671,9 @@ var GameEngine = class {
         });
       });
     }
-    if (this.screen === "playing") {
+    if (this.screen === "team_select") {
+      this.updateTeamDraft(clamped);
+    } else if (this.screen === "playing") {
       this.updateGameplay(clamped);
     }
   }
@@ -3472,12 +3740,31 @@ var GameEngine = class {
       f.camPunchPitch *= Math.exp(-dt * 14);
       f.camPunchRoll *= Math.exp(-dt * 14);
       if (f.isDead) {
+        if (f.deathGraceTimer > 0) f.deathGraceTimer = Math.max(0, f.deathGraceTimer - dt);
         f.rig.updateAnimation(dt, 0, {
           isRagdoll: true,
           isGrabbing: false,
           birdCount: 0,
           birdSpinBoost: 0
         });
+        if (f.isHuman) {
+          const gp = gamepads[f.localSlot];
+          if (gp) {
+            const startBtn = Boolean(gp.buttons[9]?.pressed);
+            if (startBtn && !f.prevGpButtons[9]) this.pauseGame();
+            f.prevGpButtons[9] = startBtn;
+            const selectBtn = Boolean(gp.buttons[8]?.pressed);
+            if (selectBtn && !f.prevGpButtons[8] && f.localSlot === 0 && this.lobby.mode !== "local") {
+              this.togglePointerLock();
+            }
+            f.prevGpButtons[8] = selectBtn;
+            const jumpBtn = Boolean(gp.buttons[0]?.pressed);
+            if (jumpBtn && !f.prevGpButtons[0] && f.deathGraceTimer <= 0 && f.lives > 0 && this.lobby.rules.respawnMode === "manual") {
+              this.manualRevivePlayer(f.localSlot);
+            }
+            f.prevGpButtons[0] = jumpBtn;
+          }
+        }
         if (f.lives > 0 && (!f.isHuman || this.lobby.rules.respawnMode === "auto")) {
           f.autoRespawnTimer -= dt;
           if (f.autoRespawnTimer <= 0) {
@@ -3672,6 +3959,12 @@ var GameEngine = class {
       const startBtn = Boolean(gp.buttons[9]?.pressed);
       if (startBtn && !f.prevGpButtons[9]) this.pauseGame();
       f.prevGpButtons[9] = startBtn;
+      const selectBtn = Boolean(gp.buttons[8]?.pressed);
+      if (selectBtn && !f.prevGpButtons[8] && f.localSlot === 0 && this.lobby.mode !== "local") {
+        this.togglePointerLock();
+      }
+      f.prevGpButtons[8] = selectBtn;
+      f.prevGpButtons[0] = Boolean(gp.buttons[0]?.pressed);
       const r2 = Boolean(gp.buttons[7]?.pressed);
       if (r2 && (!f.prevGpButtons[7] || f.weapon?.category === "ranged")) {
         this.triggerPrimaryAttack(f);
@@ -4047,12 +4340,12 @@ var GameEngine = class {
     if (this.lobbyPreviewGroup.visible) {
       this.renderer.setScissorTest(false);
       this.renderer.setViewport(0, 0, w, h);
-      const wide = w > 860;
+      const wide = w > 760;
       const aspect = w / h;
-      const dist = 4.6;
+      const dist = 4.3;
       const halfW = dist * Math.tan(THREE4.MathUtils.degToRad(this.mainCamera.fov / 2)) * aspect;
-      this.lobbyPreviewGroup.position.set(wide ? -halfW * 0.62 : 0, wide ? 0.45 : 0, 0);
-      this.mainCamera.position.set(0, 1.3, dist);
+      this.lobbyPreviewGroup.position.set(wide ? -halfW * 0.48 : 0, wide ? -0.15 : 0.2, 0);
+      this.mainCamera.position.set(0, 1.15, dist);
       this.mainCamera.lookAt(0, 0.85, 0);
       this.renderer.render(this.scene, this.mainCamera);
       return;
@@ -4077,6 +4370,9 @@ var GameEngine = class {
       this.renderer.setViewport(0, 0, w, h);
       const p0 = humans[0];
       if (p0 && p0.camera) {
+        const showThird = p0.isKnockedOut || p0.isDead;
+        p0.rig.root.visible = showThird;
+        if (p0.fpsArms) p0.fpsArms.root.visible = !showThird;
         this.positionPlayerCamera(p0, w / h);
         this.renderer.render(this.scene, p0.camera);
       } else {
@@ -4091,6 +4387,14 @@ var GameEngine = class {
     const cellH = Math.floor(h / rows);
     humans.forEach((p, idx) => {
       if (!p.camera) return;
+      for (const other of humans) {
+        const isSelf = other === p;
+        const showThird = other.isKnockedOut || other.isDead;
+        other.rig.root.visible = isSelf ? showThird : true;
+        if (other.fpsArms) {
+          other.fpsArms.root.visible = isSelf ? !showThird : false;
+        }
+      }
       const col = idx % cols;
       const row = Math.floor(idx / cols);
       const x = col * cellW;
@@ -4238,7 +4542,8 @@ var DEFAULT_SETTINGS = {
   masterVolume: 0.85,
   musicVolume: 0.55,
   sfxVolume: 0.9,
-  graphicsQuality: "medium"
+  graphicsQuality: "medium",
+  permissionsAccepted: false
 };
 var DEFAULT_LOBBY = {
   mode: "ffa",
@@ -4246,6 +4551,7 @@ var DEFAULT_LOBBY = {
   playerColor: "red",
   playerSuit: "base",
   teamSize: 3,
+  teamColors: { team1: "blue", team2: "orange" },
   botDifficulty: "soldado",
   localPlayerCount: 2,
   rules: {
@@ -4290,6 +4596,10 @@ async function loadPreferences() {
     lobby: {
       ...DEFAULT_LOBBY,
       ...savedLobby,
+      teamColors: {
+        ...DEFAULT_LOBBY.teamColors,
+        ...savedLobby.teamColors ?? {}
+      },
       rules: {
         ...DEFAULT_LOBBY.rules,
         ...savedRules,
@@ -4325,6 +4635,292 @@ function setTouchGamepadActive(active, onLook) {
   });
 }
 
+// src/gamepadNav.ts
+var GamepadMenuNavigator = class {
+  root;
+  callbacks;
+  activeEl = null;
+  lastFocusKey = null;
+  prevButtons = /* @__PURE__ */ new Map();
+  navHoldDir = null;
+  navRepeatTimer = 0;
+  screenCooldown = 0;
+  usingGamepad = false;
+  constructor(root, callbacks = {}) {
+    this.root = root;
+    this.callbacks = callbacks;
+    window.addEventListener("pointermove", () => {
+      if (this.usingGamepad) {
+        this.usingGamepad = false;
+        this.clearFocusVisual();
+      }
+    });
+  }
+  onScreenChanged(resetFocus = true) {
+    this.screenCooldown = 0.22;
+    this.navHoldDir = null;
+    this.navRepeatTimer = 0;
+    this.syncCurrentButtons();
+    if (resetFocus) {
+      this.activeEl = null;
+      this.lastFocusKey = null;
+    }
+    if (this.usingGamepad) {
+      this.restoreOrPickDefaultFocus();
+    }
+  }
+  onContentRerendered() {
+    if (!this.usingGamepad) return;
+    this.restoreOrPickDefaultFocus();
+  }
+  update(dt, enabled) {
+    const gps = navigator.getGamepads ? navigator.getGamepads() : [];
+    const activeGps = [];
+    for (const g of gps) {
+      if (g && g.connected) activeGps.push(g);
+    }
+    if (activeGps.length === 0) return;
+    if (!enabled) {
+      this.syncButtonsFromList(activeGps);
+      return;
+    }
+    if (this.screenCooldown > 0) {
+      this.screenCooldown = Math.max(0, this.screenCooldown - dt);
+      this.syncButtonsFromList(activeGps);
+      return;
+    }
+    let dir = null;
+    let rightStickX = 0;
+    const pressedNow = /* @__PURE__ */ new Map();
+    const watchBtns = [0, 1, 4, 5, 9, 12, 13, 14, 15];
+    for (const idx of watchBtns) pressedNow.set(idx, false);
+    for (const gp of activeGps) {
+      for (const idx of watchBtns) {
+        if (gp.buttons[idx]?.pressed) pressedNow.set(idx, true);
+      }
+      const lx = gp.axes[0] ?? 0;
+      const ly = gp.axes[1] ?? 0;
+      const rx = gp.axes[2] ?? 0;
+      if (Math.abs(rx) > 0.22) rightStickX += rx;
+      if (!dir) {
+        if (gp.buttons[12]?.pressed || ly < -0.5) dir = "up";
+        else if (gp.buttons[13]?.pressed || ly > 0.5) dir = "down";
+        else if (gp.buttons[14]?.pressed || lx < -0.5) dir = "left";
+        else if (gp.buttons[15]?.pressed || lx > 0.5) dir = "right";
+      }
+    }
+    if (Math.abs(rightStickX) > 0.22) {
+      this.callbacks.onRotatePreview?.(rightStickX * dt);
+    }
+    const justPressed = (btn) => Boolean(pressedNow.get(btn)) && !Boolean(this.prevButtons.get(btn));
+    if (dir) {
+      this.usingGamepad = true;
+      if (dir !== this.navHoldDir) {
+        this.navHoldDir = dir;
+        this.navRepeatTimer = 0.28;
+        this.handleDirection(dir);
+      } else {
+        this.navRepeatTimer -= dt;
+        if (this.navRepeatTimer <= 0) {
+          this.navRepeatTimer = 0.13;
+          this.handleDirection(dir);
+        }
+      }
+    } else {
+      this.navHoldDir = null;
+      this.navRepeatTimer = 0;
+    }
+    if (justPressed(0)) {
+      this.usingGamepad = true;
+      if (!this.activeEl || !this.activeEl.isConnected) {
+        this.restoreOrPickDefaultFocus();
+      }
+      if (this.activeEl && this.activeEl.isConnected) {
+        this.lastFocusKey = this.getElementKey(this.activeEl);
+        this.activeEl.click();
+      }
+    }
+    if (justPressed(1)) {
+      this.usingGamepad = true;
+      const backBtn = this.root.querySelector(
+        '[data-gp-back], [data-act="close"], [data-act="back"], [data-act="resume"], [data-act="menu"]'
+      );
+      backBtn?.click();
+    }
+    if (justPressed(4)) {
+      this.usingGamepad = true;
+      this.callbacks.onShoulderTab?.(-1);
+    }
+    if (justPressed(5)) {
+      this.usingGamepad = true;
+      this.callbacks.onShoulderTab?.(1);
+    }
+    if (justPressed(9)) {
+      this.usingGamepad = true;
+      const startBtn = this.root.querySelector(
+        '[data-gp-start], [data-act="start"], [data-act="resume"], [data-act="confirm-draft"], [data-act="play"]'
+      );
+      startBtn?.click();
+    }
+    for (const [k, v] of pressedNow) {
+      this.prevButtons.set(k, v);
+    }
+  }
+  syncCurrentButtons() {
+    const gps = navigator.getGamepads ? navigator.getGamepads() : [];
+    const active = [];
+    for (const g of gps) if (g && g.connected) active.push(g);
+    this.syncButtonsFromList(active);
+  }
+  syncButtonsFromList(activeGps) {
+    const watchBtns = [0, 1, 4, 5, 9, 12, 13, 14, 15];
+    for (const idx of watchBtns) {
+      let down = false;
+      for (const gp of activeGps) {
+        if (gp.buttons[idx]?.pressed) {
+          down = true;
+          break;
+        }
+      }
+      this.prevButtons.set(idx, down);
+    }
+  }
+  getFocusableElements() {
+    const overlays = this.root.querySelectorAll(".arcade-overlay");
+    const scope = overlays.length > 0 ? overlays[overlays.length - 1] : this.root;
+    const raw = scope.querySelectorAll(
+      'button:not([disabled]):not(.disabled), input[type="range"]:not([disabled]), [data-gp-focusable="true"]'
+    );
+    const list = [];
+    for (const el of raw) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 4 && rect.height > 4 && el.offsetParent !== null) {
+        list.push(el);
+      }
+    }
+    return list;
+  }
+  getElementKey(el) {
+    const attrs = [
+      "data-gp-id",
+      "data-act",
+      "data-tab",
+      "data-mode",
+      "data-arena",
+      "data-color",
+      "data-suit",
+      "data-diff",
+      "data-teamsize",
+      "data-localcount",
+      "data-draft-color",
+      "data-set",
+      "data-qual",
+      "data-lives-delta"
+    ];
+    for (const a of attrs) {
+      const v = el.getAttribute(a);
+      if (v !== null) return `${a}:${v}`;
+    }
+    const rule = el.getAttribute("data-rule");
+    if (rule) return `rule:${rule}:${el.getAttribute("data-val") ?? ""}`;
+    return null;
+  }
+  restoreOrPickDefaultFocus() {
+    const list = this.getFocusableElements();
+    if (list.length === 0) {
+      this.activeEl = null;
+      return;
+    }
+    if (this.lastFocusKey) {
+      const match = list.find((el) => this.getElementKey(el) === this.lastFocusKey);
+      if (match) {
+        this.setFocus(match);
+        return;
+      }
+    }
+    const preferred = list.find((el) => el.hasAttribute("data-gp-default")) ?? list.find((el) => el.classList.contains("active")) ?? list.find((el) => el.classList.contains("primary")) ?? list[0];
+    this.setFocus(preferred);
+  }
+  handleDirection(dir) {
+    const list = this.getFocusableElements();
+    if (list.length === 0) return;
+    if (!this.activeEl || !this.activeEl.isConnected || !list.includes(this.activeEl)) {
+      this.restoreOrPickDefaultFocus();
+      this.callbacks.onNavigateSfx?.();
+      return;
+    }
+    if (this.activeEl instanceof HTMLInputElement && this.activeEl.type === "range" && (dir === "left" || dir === "right")) {
+      const step = Number(this.activeEl.step) || 1;
+      const min = Number(this.activeEl.min);
+      const max = Number(this.activeEl.max);
+      const cur = Number(this.activeEl.value);
+      const next = Math.max(min, Math.min(max, cur + (dir === "right" ? step : -step)));
+      if (next !== cur) {
+        this.activeEl.value = String(Math.round(next * 1e3) / 1e3);
+        this.activeEl.dispatchEvent(new Event("input", { bubbles: true }));
+        this.callbacks.onNavigateSfx?.();
+      }
+      return;
+    }
+    const curRect = this.activeEl.getBoundingClientRect();
+    const cx = curRect.left + curRect.width / 2;
+    const cy = curRect.top + curRect.height / 2;
+    let best = null;
+    let bestScore = Infinity;
+    for (const cand of list) {
+      if (cand === this.activeEl) continue;
+      const r = cand.getBoundingClientRect();
+      const tx = r.left + r.width / 2;
+      const ty = r.top + r.height / 2;
+      const dx = tx - cx;
+      const dy = ty - cy;
+      let primary = 0;
+      let secondary = 0;
+      if (dir === "right") {
+        if (dx <= 6) continue;
+        primary = dx;
+        secondary = Math.abs(dy);
+      } else if (dir === "left") {
+        if (dx >= -6) continue;
+        primary = -dx;
+        secondary = Math.abs(dy);
+      } else if (dir === "down") {
+        if (dy <= 6) continue;
+        primary = dy;
+        secondary = Math.abs(dx);
+      } else {
+        if (dy >= -6) continue;
+        primary = -dy;
+        secondary = Math.abs(dx);
+      }
+      const score = primary + secondary * 2.4;
+      if (score < bestScore) {
+        bestScore = score;
+        best = cand;
+      }
+    }
+    if (!best && list.length > 1) {
+      const idx = list.indexOf(this.activeEl);
+      const step = dir === "right" || dir === "down" ? 1 : -1;
+      best = list[(idx + step + list.length) % list.length];
+    }
+    if (best && best !== this.activeEl) {
+      this.setFocus(best);
+      this.callbacks.onNavigateSfx?.();
+    }
+  }
+  clearFocusVisual() {
+    this.root.querySelectorAll(".gp-focus").forEach((el) => el.classList.remove("gp-focus"));
+  }
+  setFocus(el) {
+    this.clearFocusVisual();
+    this.activeEl = el;
+    this.lastFocusKey = this.getElementKey(el);
+    el.classList.add("gp-focus");
+    el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }
+};
+
 // src/ui.ts
 function formatTimer(seconds, unlimited) {
   if (unlimited) return "\u221E";
@@ -4333,18 +4929,64 @@ function formatTimer(seconds, unlimited) {
   const rem = s % 60;
   return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
 }
+var LOBBY_TABS = [
+  { id: "mode", icon: "\u{1F579}\uFE0F", label: "Modo de Juego" },
+  { id: "arena", icon: "\u{1F5FA}\uFE0F", label: "Selector de Arenas" },
+  { id: "rules", icon: "\u2694\uFE0F", label: "Reglas de Combate" },
+  { id: "character", icon: "\u{1F3A8}", label: "Personaje / Disfraces" }
+];
 var GameUI = class {
   root;
   engine;
   hudContainer = null;
+  hudRefs = null;
+  lastKillfeedSig = "";
+  lastSplitCount = -1;
+  lobbyTab = "mode";
   draggingPreview = false;
   lastDragX = 0;
   showActiveRulesModal = false;
+  showPermissionsModal = false;
+  draftTimerEl = null;
+  lastDraftSig = "";
+  gpNav;
   constructor(root, engine) {
     this.root = root;
     this.engine = engine;
     this.engine.onScreenChange = (s) => this.renderScreen(s);
     this.engine.onHudUpdate = (snap) => this.updateHud(snap);
+    this.engine.onTeamDraftUpdate = (draft) => this.updateTeamDraftView(draft);
+    this.gpNav = new GamepadMenuNavigator(this.root, {
+      onShoulderTab: (dir) => {
+        if (this.engine.screen !== "lobby" || this.showPermissionsModal) return;
+        const idx = LOBBY_TABS.findIndex((t) => t.id === this.lobbyTab);
+        const nextIdx = (idx + dir + LOBBY_TABS.length) % LOBBY_TABS.length;
+        this.clickSfx();
+        this.setLobbyTab(LOBBY_TABS[nextIdx].id);
+      },
+      onRotatePreview: (delta) => {
+        if (this.engine.screen === "lobby" && this.lobbyTab === "character") {
+          this.engine.lobbyPreviewYaw += delta * 2.8;
+        }
+      },
+      onNavigateSfx: () => {
+        this.engine.audio.unlock();
+        this.engine.audio.playClick();
+      }
+    });
+    window.addEventListener("pointermove", (e) => {
+      if (!this.draggingPreview) return;
+      const dx = e.clientX - this.lastDragX;
+      this.lastDragX = e.clientX;
+      this.engine.lobbyPreviewYaw += dx * 0.012;
+    });
+    window.addEventListener("pointerup", () => {
+      this.draggingPreview = false;
+    });
+  }
+  updateGamepadNav(dt) {
+    const menusActive = this.engine.screen !== "playing" || this.showPermissionsModal;
+    this.gpNav.update(dt, menusActive);
   }
   clickSfx() {
     this.engine.audio.unlock();
@@ -4353,23 +4995,52 @@ var GameUI = class {
   getConnectedGamepadCount() {
     const gps = navigator.getGamepads ? navigator.getGamepads() : [];
     let c = 0;
-    for (const g of gps) if (g) c++;
+    for (const g of gps) if (g && g.connected) c++;
     return c;
+  }
+  setLobbyTab(tab) {
+    this.lobbyTab = tab;
+    this.engine.setLobbyCharacterPreviewVisible(tab === "character");
+    this.renderLobby();
+    this.gpNav.onContentRerendered();
+  }
+  launchFromLobby() {
+    savePreferences(this.engine.settings, this.engine.lobby);
+    if (this.engine.lobby.mode === "teams") {
+      this.engine.startTeamColorDraft();
+    } else {
+      this.engine.startMatch();
+    }
   }
   renderScreen(screen) {
     this.showActiveRulesModal = false;
+    this.draggingPreview = false;
+    this.draftTimerEl = null;
+    this.lastDraftSig = "";
+    if (screen === "title" && !this.engine.settings.permissionsAccepted) {
+      this.showPermissionsModal = true;
+    } else if (screen === "playing") {
+      this.showPermissionsModal = false;
+    }
+    this.engine.setLobbyCharacterPreviewVisible(screen === "lobby" && this.lobbyTab === "character");
     setTouchGamepadActive(
       screen === "playing" && this.engine.lobby.mode !== "local",
       (dx, dy) => this.engine.handleTouchLook(dx, dy)
     );
     this.root.innerHTML = "";
     this.hudContainer = null;
+    this.hudRefs = null;
+    this.lastKillfeedSig = "";
+    this.lastSplitCount = -1;
     switch (screen) {
       case "title":
         this.renderTitle();
         break;
       case "lobby":
         this.renderLobby();
+        break;
+      case "team_select":
+        this.renderTeamSelect();
         break;
       case "settings":
         this.renderSettings();
@@ -4388,6 +5059,10 @@ var GameUI = class {
         this.renderResults();
         break;
     }
+    if (this.showPermissionsModal && screen !== "playing") {
+      this.appendPermissionsModal();
+    }
+    this.gpNav.onScreenChanged(true);
   }
   renderTitle() {
     const el = document.createElement("div");
@@ -4399,7 +5074,7 @@ var GameUI = class {
         <p class="logo-sub">\xA1Brazos locos, armas absurdas y noqueos \xE9picos!</p>
       </div>
       <div class="title-menu interactive">
-        <button class="arc-btn primary" data-act="play">Jugar / Crear Partida</button>
+        <button class="arc-btn primary" data-act="play" data-gp-default>Jugar / Crear Partida</button>
         <div class="title-menu-row">
           <button class="arc-btn blue" data-act="practice">Modo Pr\xE1ctica</button>
           <button class="arc-btn purple" data-act="tutorial">Tutorial</button>
@@ -4408,6 +5083,10 @@ var GameUI = class {
           <button class="arc-btn yellow sm" data-act="settings">Configuraci\xF3n General</button>
           <button class="arc-btn sm" data-act="controls">Controles</button>
         </div>
+        <button class="arc-btn sm" style="background:linear-gradient(180deg,#334155,#1e293b);" data-act="permissions">
+          \u{1F512} Permisos y Seguridad del Navegador
+        </button>
+        <div class="gp-bar-hint">\u{1F3AE} Compatible con Mando en men\xFAs (Stick/D-Pad \u2022 A Aceptar \u2022 B Volver)</div>
       </div>
     `;
     el.querySelector('[data-act="play"]')?.addEventListener("click", () => {
@@ -4417,6 +5096,7 @@ var GameUI = class {
     el.querySelector('[data-act="practice"]')?.addEventListener("click", () => {
       this.clickSfx();
       this.engine.lobby.mode = "practice";
+      this.lobbyTab = "mode";
       this.engine.setScreen("lobby");
     });
     el.querySelector('[data-act="tutorial"]')?.addEventListener("click", () => {
@@ -4431,158 +5111,319 @@ var GameUI = class {
       this.clickSfx();
       this.engine.setScreen("controls");
     });
+    el.querySelector('[data-act="permissions"]')?.addEventListener("click", () => {
+      this.clickSfx();
+      this.showPermissionsModal = true;
+      this.renderScreen(this.engine.screen);
+    });
     this.root.appendChild(el);
+  }
+  appendPermissionsModal() {
+    const overlay = document.createElement("div");
+    overlay.className = "arcade-overlay";
+    overlay.innerHTML = `
+      <div class="arcade-panel" style="width:min(680px,95vw);">
+        <div class="arcade-panel-header" style="background:linear-gradient(90deg,#16a34a,#0284c7);">
+          <h2 class="arcade-panel-title">\u{1F512} Permisos del Navegador y Seguridad</h2>
+          <button class="arc-btn red sm" data-act="close-perm" data-gp-back>\u2715</button>
+        </div>
+        <div class="arcade-panel-body">
+          <div class="perm-badge-safe">
+            \u2705 100% Seguro y Local: Este juego se ejecuta completamente en tu navegador.
+            NO solicita c\xE1mara, micr\xF3fono, ubicaci\xF3n ni acceso a tus archivos, y NO env\xEDa datos personales.
+          </div>
+          <div class="perm-list">
+            <div class="perm-item">
+              <strong>\u{1F5B1}\uFE0F Bloqueo de Puntero (Pointer Lock)</strong>
+              Permite mover la c\xE1mara en 1\xAA persona libremente sin que el rat\xF3n salga de la ventana. Puedes bloquearlo o liberarlo en cualquier momento con la tecla <b>L</b>, bot\xF3n <b>Select</b> (mando) o el bot\xF3n en pantalla.
+            </div>
+            <div class="perm-item">
+              <strong>\u{1F50A} Audio del Navegador</strong>
+              Necesita un clic inicial para activar la m\xFAsica arcade y los efectos de sonido locales (Web Audio API).
+            </div>
+            <div class="perm-item">
+              <strong>\u{1F3AE} Mandos / Gamepad API</strong>
+              Detecta controles conectados por USB o Bluetooth para navegar por todos los men\xFAs y jugar en pantalla dividida.
+            </div>
+            <div class="perm-item">
+              <strong>\u{1F5A5}\uFE0F Pantalla Completa (Opcional)</strong>
+              Oculta las barras del navegador para jugar sin distracciones. Se puede salir en cualquier momento con <b>ESC</b>.
+            </div>
+          </div>
+          <div style="font-size:0.82rem;color:#cbd5e1;">
+            Por seguridad del navegador, el puntero y la pantalla completa solo se activan cuando t\xFA haces clic o pulsas el acceso directo.
+          </div>
+        </div>
+        <div class="arcade-panel-footer">
+          <button class="arc-btn blue sm" data-act="perm-fullscreen">\u{1F5A5}\uFE0F Activar Pantalla Completa</button>
+          <button class="arc-btn primary sm" data-act="perm-accept" data-gp-default>\u2705 Entendido, Activar Audio y Jugar</button>
+        </div>
+      </div>
+    `;
+    const acceptAndClose = () => {
+      this.clickSfx();
+      this.engine.settings.permissionsAccepted = true;
+      savePreferences(this.engine.settings, this.engine.lobby);
+      this.showPermissionsModal = false;
+      overlay.remove();
+      this.gpNav.onScreenChanged(true);
+    };
+    overlay.querySelector('[data-act="perm-accept"]')?.addEventListener("click", acceptAndClose);
+    overlay.querySelector('[data-act="close-perm"]')?.addEventListener("click", acceptAndClose);
+    overlay.querySelector('[data-act="perm-fullscreen"]')?.addEventListener("click", () => {
+      this.clickSfx();
+      if (!document.fullscreenElement) {
+        void document.documentElement.requestFullscreen?.().catch(() => {
+        });
+      }
+      acceptAndClose();
+    });
+    this.root.appendChild(overlay);
   }
   renderLobby() {
     const l = this.engine.lobby;
     const r = l.rules;
     const gpCount = this.getConnectedGamepadCount();
-    const el = document.createElement("div");
-    el.className = "lobby-screen";
-    el.innerHTML = `
-      <div class="lobby-top">
-        <button class="arc-btn red sm" data-act="back">\u2190 Volver</button>
-        <div class="hud-pill" style="font-size:1.25rem;color:var(--c-yellow)">SALA DE PREPARACI\xD3N</div>
-        <button class="arc-btn yellow sm" data-act="settings">Ajustes</button>
-      </div>
-
-      <div class="lobby-preview-zone" id="preview-drag">
-        <div class="lobby-drag-hint">\u2194 Arrastra para rotar tu personaje</div>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          <div>
-            <div class="sec-title">Color Gomoso</div>
-            <div class="swatch-row">
-              ${PLAYER_COLORS.map(
-      (c) => `<button class="swatch ${l.playerColor === c.id ? "active" : ""}" data-color="${c.id}" title="${c.name}" style="background:${c.css}"></button>`
-    ).join("")}
-            </div>
+    const activeArena = ARENAS.find((a) => a.id === l.arena) ?? ARENAS[0];
+    const modeLabels = {
+      ffa: "Todos contra Todos",
+      teams: `Equipos ${l.teamSize}v${l.teamSize}`,
+      practice: "Pr\xE1ctica vs Bots",
+      local: `Local (${l.localPlayerCount}J)`,
+      tutorial: "Tutorial"
+    };
+    let stageHtml = "";
+    if (this.lobbyTab === "mode") {
+      const modeCards = [
+        {
+          id: "ffa",
+          icon: "\u2694\uFE0F",
+          title: "Todos contra Todos (FFA)",
+          desc: "Batalla ca\xF3tica individual: cada luchador pelea por su cuenta hasta quedar en pie."
+        },
+        {
+          id: "teams",
+          icon: "\u{1F6E1}\uFE0F",
+          title: `Equipos (${l.teamSize}v${l.teamSize})`,
+          desc: "Escuadrones con selecci\xF3n de color por Capit\xE1n antes de iniciar para distinguir aliados y rivales."
+        },
+        {
+          id: "practice",
+          icon: "\u{1F916}",
+          title: "Pr\xE1ctica vs Bots",
+          desc: "Entrena armas, agarres y noqueos frente a bots con dificultad ajustable."
+        },
+        {
+          id: "local",
+          icon: "\u{1F3AE}",
+          title: "Multijugador Local",
+          desc: "Pantalla dividida para 2 a 4 jugadores en el mismo equipo usando mandos (Gamepad API)."
+        }
+      ];
+      let subOptions = "";
+      if (l.mode === "teams") {
+        subOptions = `
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="rule-label">Tama\xF1o de equipo:</span>
+            ${[1, 2, 3, 4, 5].map((n) => `<button class="chip ${l.teamSize === n ? "active" : ""}" data-teamsize="${n}">${n}v${n}</button>`).join("")}
           </div>
-          <div>
-            <div class="sec-title">Traje / Skin</div>
-            <div class="chip-grid">
-              ${PLAYER_SUITS.map(
-      (s) => `<button class="chip ${l.playerSuit === s.id ? "active" : ""}" data-suit="${s.id}">${s.name}</button>`
-    ).join("")}
-            </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="rule-label">Dificultad Bots:</span>
+            ${BOT_DIFFICULTIES.map(
+          (d) => `<button class="chip ${l.botDifficulty === d.id ? "active" : ""}" data-diff="${d.id}">${d.name}</button>`
+        ).join("")}
           </div>
-        </div>
-      </div>
-
-      <div class="lobby-config">
-        <div>
-          <div class="sec-title">Modo de Juego</div>
-          <div class="chip-grid">
-            <button class="chip ${l.mode === "ffa" ? "active" : ""}" data-mode="ffa">Todos contra Todos (FFA)</button>
-            <button class="chip ${l.mode === "teams" ? "active" : ""}" data-mode="teams">Equipos (${l.teamSize}v${l.teamSize})</button>
-            <button class="chip ${l.mode === "practice" ? "active" : ""}" data-mode="practice">Pr\xE1ctica vs Bots</button>
-            <button class="chip ${l.mode === "local" ? "active" : ""}" data-mode="local">Multijugador Local</button>
+        `;
+      } else if (l.mode === "local") {
+        subOptions = `
+          <div style="font-weight:700;font-size:0.9rem;color:#7dd3fc;">
+            \u{1F3AE} Mandos detectados: <b style="color:var(--c-yellow)">${gpCount}</b> (Exclusivo con mandos / Gamepad API)
           </div>
-          ${l.mode === "teams" ? `<div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                  <span class="rule-label">Tama\xF1o de equipo:</span>
-                  ${[1, 2, 3, 4, 5].map((n) => `<button class="chip ${l.teamSize === n ? "active" : ""}" data-teamsize="${n}">${n}v${n}</button>`).join("")}
-                </div>` : ""}
-          ${l.mode === "practice" || l.mode === "ffa" || l.mode === "teams" ? `<div style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                  <span class="rule-label">Dificultad Bots:</span>
-                  ${BOT_DIFFICULTIES.map(
-      (d) => `<button class="chip ${l.botDifficulty === d.id ? "active" : ""}" data-diff="${d.id}">${d.name}</button>`
-    ).join("")}
-                </div>` : ""}
-          ${l.mode === "local" ? `<div style="margin-top:6px;padding:8px 10px;border-radius:10px;background:rgba(56,189,248,0.16);border:2px solid #38bdf8;">
-                  <div style="font-weight:700;font-size:0.85rem;color:#7dd3fc;">
-                    \u{1F3AE} Mandos detectados: <b>${gpCount}</b> (Exclusivo con mandos / Gamepad API)
-                  </div>
-                  <div style="margin-top:5px;display:flex;gap:6px;align-items:center;">
-                    <span class="rule-label">Jugadores pantalla dividida:</span>
-                    ${[2, 3, 4].map((n) => `<button class="chip ${l.localPlayerCount === n ? "active" : ""}" data-localcount="${n}">${n} Jugadores</button>`).join("")}
-                  </div>
-                </div>` : ""}
-        </div>
-
-        <div>
-          <div class="sec-title">Selector de Arena (4 Arenas)</div>
-          <div class="arena-grid">
-            ${ARENAS.map(
-      (a) => `
-              <button class="arena-card ${l.arena === a.id ? "active" : ""}" data-arena="${a.id}">
-                <div class="arena-card-title">${a.name}</div>
-                <div class="arena-card-desc">${a.desc}</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="rule-label">Jugadores pantalla dividida:</span>
+            ${[2, 3, 4].map((n) => `<button class="chip ${l.localPlayerCount === n ? "active" : ""}" data-localcount="${n}">${n} Jugadores</button>`).join("")}
+          </div>
+        `;
+      } else {
+        subOptions = `
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="rule-label">Dificultad de Bots:</span>
+            ${BOT_DIFFICULTIES.map(
+          (d) => `<button class="chip ${l.botDifficulty === d.id ? "active" : ""}" data-diff="${d.id}">${d.name}</button>`
+        ).join("")}
+          </div>
+        `;
+      }
+      stageHtml = `
+        <div class="mode-cards-grid">
+          ${modeCards.map(
+        (m) => `
+              <button class="mode-card ${l.mode === m.id ? "active" : ""}" data-mode="${m.id}" ${l.mode === m.id ? "data-gp-default" : ""}>
+                <div class="mode-card-head">
+                  <span class="mode-card-title">${m.icon} ${m.title}</span>
+                  ${l.mode === m.id ? `<span class="chip active" style="pointer-events:none;">SELECCIONADO</span>` : ""}
+                </div>
+                <div class="mode-card-desc">${m.desc}</div>
               </button>`
-    ).join("")}
-          </div>
+      ).join("")}
         </div>
-
-        <div>
-          <div class="sec-title">Reglas de Combate</div>
-          <div class="rules-grid">
-            <div class="rule-item">
-              <span class="rule-label">Armas de Fuego</span>
-              <div class="chip-grid">
-                <button class="chip ${r.firearmsEnabled ? "active" : ""}" data-rule="firearms" data-val="1">ON</button>
-                <button class="chip ${!r.firearmsEnabled ? "active" : ""}" data-rule="firearms" data-val="0">OFF</button>
-              </div>
-            </div>
-            <div class="rule-item">
-              <span class="rule-label">Armas Blancas</span>
-              <div class="chip-grid">
-                <button class="chip ${r.meleeEnabled ? "active" : ""}" data-rule="melee" data-val="1">ON</button>
-                <button class="chip ${!r.meleeEnabled ? "active" : ""}" data-rule="melee" data-val="0">OFF</button>
-              </div>
-            </div>
-            <div class="rule-item">
-              <span class="rule-label">Nivel de Da\xF1o</span>
-              <div class="chip-grid">
-                <button class="chip ${r.damageLevel === "low" ? "active" : ""}" data-rule="dmg" data-val="low">Bajo</button>
-                <button class="chip ${r.damageLevel === "medium" ? "active" : ""}" data-rule="dmg" data-val="medium">Medio</button>
-                <button class="chip ${r.damageLevel === "high" ? "active" : ""}" data-rule="dmg" data-val="high">Alto</button>
-              </div>
-            </div>
-            <div class="rule-item">
-              <span class="rule-label">Vidas (1 - 99): <b style="color:var(--c-yellow)">${r.lives}</b></span>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <button class="chip" data-lives-delta="-1">-1</button>
-                <input type="range" min="1" max="99" value="${r.lives}" data-rule="lives" style="width:100%" />
-                <button class="chip" data-lives-delta="1">+1</button>
-              </div>
-            </div>
-            <div class="rule-item">
-              <span class="rule-label">Muerte Instant\xE1nea</span>
-              <div class="chip-grid">
-                <button class="chip ${r.instantDeath ? "active" : ""}" data-rule="instant" data-val="1">ON</button>
-                <button class="chip ${!r.instantDeath ? "active" : ""}" data-rule="instant" data-val="0">OFF</button>
-              </div>
-            </div>
-            <div class="rule-item">
-              <span class="rule-label">Reaparici\xF3n</span>
-              <div class="chip-grid">
-                <button class="chip ${r.respawnMode === "manual" ? "active" : ""}" data-rule="respawn" data-val="manual">Manual</button>
-                <button class="chip ${r.respawnMode === "auto" ? "active" : ""}" data-rule="respawn" data-val="auto">Autom\xE1tica</button>
-              </div>
-            </div>
-            <div class="rule-item" style="grid-column:1 / -1;">
-              <span class="rule-label">Tiempo de Partida</span>
-              <div class="chip-grid">
-                ${[
-      [60, "1 Min."],
-      [300, "5 Min."],
-      [600, "10 Min."],
-      [900, "15 Min."],
-      [1200, "20 Min."],
-      [0, "Sin Tiempo"]
-    ].map(
-      ([sec, label]) => `<button class="chip ${r.matchTimeSeconds === sec ? "active" : ""}" data-rule="time" data-val="${sec}">${label}</button>`
-    ).join("")}
-              </div>
+        <div class="mode-subpanel">${subOptions}</div>
+      `;
+    } else if (this.lobbyTab === "arena") {
+      stageHtml = `
+        <div class="arena-showcase-grid">
+          ${ARENAS.map((a) => {
+        const previewUrl = this.engine.arenaPreviews[a.id];
+        const isSel = l.arena === a.id;
+        return `
+              <button class="arena-big-card ${isSel ? "active" : ""}" data-arena="${a.id}" ${isSel ? "data-gp-default" : ""}>
+                ${previewUrl ? `<img class="arena-preview-img" src="${previewUrl}" alt="${a.name}" />` : `<div class="arena-preview-img" style="background:linear-gradient(135deg,#${a.skyColor.toString(16).padStart(6, "0")},#${a.fogColor.toString(16).padStart(6, "0")});"></div>`}
+                ${isSel ? `<div class="arena-selected-pill">\u2713 SELECCIONADA</div>` : ""}
+                <div class="arena-card-scrim">
+                  <div class="arena-card-title" style="font-size:1.25rem;margin-bottom:4px;">${a.name}</div>
+                  <div class="arena-card-desc" style="font-size:0.86rem;">${a.desc}</div>
+                </div>
+              </button>
+            `;
+      }).join("")}
+        </div>
+      `;
+    } else if (this.lobbyTab === "rules") {
+      stageHtml = `
+        <div class="rules-stage-grid">
+          <div class="rule-card-big">
+            <div class="rule-card-title">\u{1F52B} Armas de Fuego</div>
+            <div class="chip-grid">
+              <button class="chip ${r.firearmsEnabled ? "active" : ""}" data-rule="firearms" data-val="1" data-gp-default>ON</button>
+              <button class="chip ${!r.firearmsEnabled ? "active" : ""}" data-rule="firearms" data-val="0">OFF</button>
             </div>
           </div>
-          ${!r.firearmsEnabled && !r.meleeEnabled ? `<div style="margin-top:6px;font-size:0.82rem;color:#fde047;font-weight:700;">\u{1F94A} \xA1Modo Pu\xF1o Limpio activado! (Sin armas)</div>` : ""}
+          <div class="rule-card-big">
+            <div class="rule-card-title">\u{1F373} Armas Blancas</div>
+            <div class="chip-grid">
+              <button class="chip ${r.meleeEnabled ? "active" : ""}" data-rule="melee" data-val="1">ON</button>
+              <button class="chip ${!r.meleeEnabled ? "active" : ""}" data-rule="melee" data-val="0">OFF</button>
+            </div>
+          </div>
+          <div class="rule-card-big">
+            <div class="rule-card-title">\u{1F4A5} Nivel de Da\xF1o</div>
+            <div class="chip-grid">
+              <button class="chip ${r.damageLevel === "low" ? "active" : ""}" data-rule="dmg" data-val="low">Bajo</button>
+              <button class="chip ${r.damageLevel === "medium" ? "active" : ""}" data-rule="dmg" data-val="medium">Medio</button>
+              <button class="chip ${r.damageLevel === "high" ? "active" : ""}" data-rule="dmg" data-val="high">Alto</button>
+            </div>
+          </div>
+          <div class="rule-card-big">
+            <div class="rule-card-title">\u2764\uFE0F Vidas (1 - 99): <span style="color:#fff;">${r.lives}</span></div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <button class="chip" data-lives-delta="-1">-1</button>
+              <input type="range" min="1" max="99" value="${r.lives}" data-rule="lives" style="width:100%" />
+              <button class="chip" data-lives-delta="1">+1</button>
+            </div>
+          </div>
+          <div class="rule-card-big">
+            <div class="rule-card-title">\u2620\uFE0F Muerte Instant\xE1nea</div>
+            <div class="chip-grid">
+              <button class="chip ${r.instantDeath ? "active" : ""}" data-rule="instant" data-val="1">ON</button>
+              <button class="chip ${!r.instantDeath ? "active" : ""}" data-rule="instant" data-val="0">OFF</button>
+            </div>
+          </div>
+          <div class="rule-card-big">
+            <div class="rule-card-title">\u{1F504} Reaparici\xF3n</div>
+            <div class="chip-grid">
+              <button class="chip ${r.respawnMode === "manual" ? "active" : ""}" data-rule="respawn" data-val="manual">Manual</button>
+              <button class="chip ${r.respawnMode === "auto" ? "active" : ""}" data-rule="respawn" data-val="auto">Autom\xE1tica</button>
+            </div>
+          </div>
+          <div class="rule-card-big wide">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+              <div class="rule-card-title" style="margin:0;">\u23F1\uFE0F Tiempo de Partida</div>
+              ${!r.firearmsEnabled && !r.meleeEnabled ? `<span style="font-size:0.88rem;color:#fde047;font-weight:700;">\u{1F94A} \xA1Modo Pu\xF1o Limpio activado! (Sin armas)</span>` : ""}
+            </div>
+            <div class="chip-grid">
+              ${[
+        [60, "1 Min."],
+        [300, "5 Min."],
+        [600, "10 Min."],
+        [900, "15 Min."],
+        [1200, "20 Min."],
+        [0, "Sin Tiempo"]
+      ].map(
+        ([sec, label]) => `<button class="chip ${r.matchTimeSeconds === sec ? "active" : ""}" data-rule="time" data-val="${sec}">${label}</button>`
+      ).join("")}
+            </div>
+          </div>
         </div>
+      `;
+    } else {
+      const isTeams = l.mode === "teams";
+      stageHtml = `
+        <div class="char-stage-grid">
+          <div class="char-3d-stage" id="preview-drag">
+            <div class="lobby-drag-hint">\u2194 Arrastra (o usa Stick Derecho) para rotar tu personaje</div>
+            <div class="hud-pill" style="font-size:0.9rem;">
+              ${PLAYER_SUITS.find((s) => s.id === l.playerSuit)?.name ?? "Cuerpo base"}
+            </div>
+          </div>
+          <div class="char-options-panel">
+            <div>
+              <div class="sec-title" style="font-size:1.2rem;">\u{1F3A8} Color Gomoso</div>
+              ${isTeams ? `<div class="team-lock-banner">
+                      \u{1F6E1}\uFE0F <b>Modo Equipos activo:</b> el color de todo tu equipo lo elige tu <b>Capit\xE1n</b> en la pantalla previa al combate para evitar confusiones. Aqu\xED puedes personalizar libremente tu <b>disfraz</b>.
+                    </div>` : `<div class="swatch-row" style="gap:12px;">
+                      ${PLAYER_COLORS.map(
+        (c) => `<button class="swatch lg ${l.playerColor === c.id ? "active" : ""}" data-color="${c.id}" title="${c.name}" style="background:${c.css}" ${l.playerColor === c.id ? "data-gp-default" : ""}></button>`
+      ).join("")}
+                    </div>`}
+            </div>
+            <div>
+              <div class="sec-title" style="font-size:1.2rem;">\u{1F3AD} Traje / Disfraz</div>
+              <div class="suit-cards-grid">
+                ${PLAYER_SUITS.map(
+        (s) => `<button class="suit-card ${l.playerSuit === s.id ? "active" : ""}" data-suit="${s.id}" ${isTeams && l.playerSuit === s.id ? "data-gp-default" : ""}>${s.name}</button>`
+      ).join("")}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    const tabIdx = LOBBY_TABS.findIndex((t) => t.id === this.lobbyTab);
+    const nextTab = LOBBY_TABS[(tabIdx + 1) % LOBBY_TABS.length];
+    const el = document.createElement("div");
+    el.className = `lobby-shell ${this.lobbyTab === "character" ? "char-view" : ""}`;
+    el.innerHTML = `
+      <div class="lobby-header">
+        <button class="arc-btn red sm" data-act="back" data-gp-back>\u2190 Volver</button>
+        <div class="hud-pill" style="font-size:1.2rem;color:var(--c-yellow)">
+          SALA DE PREPARACI\xD3N <span style="font-size:0.78rem;color:#cbd5e1;font-family:var(--font-body);">(LB / RB cambian de vista)</span>
+        </div>
+        <button class="arc-btn yellow sm" data-act="settings">\u2699\uFE0F Ajustes</button>
       </div>
 
-      <div class="lobby-bottom">
-        <div class="hud-pill" style="font-size:0.9rem;">
-          ${ARENAS.find((a) => a.id === l.arena)?.name ?? ""}
+      <div class="lobby-tabs">
+        ${LOBBY_TABS.map(
+      (t) => `
+          <button class="lobby-tab ${this.lobbyTab === t.id ? "active" : ""}" data-tab="${t.id}">
+            <span>${t.icon}</span><span>${t.label}</span>
+          </button>`
+    ).join("")}
+      </div>
+
+      <div class="lobby-stage">${stageHtml}</div>
+
+      <div class="lobby-footer">
+        <div class="lobby-summary-pills">
+          <div class="summary-badge">Modo: <b>${modeLabels[l.mode]}</b></div>
+          <div class="summary-badge">Arena: <b>${activeArena.name}</b></div>
+          <div class="summary-badge">Vidas: <b>${r.lives}</b></div>
         </div>
-        <button class="arc-btn primary" data-act="start">\xA1INICIAR BATALLA!</button>
+        <div style="display:flex;gap:10px;align-items:center;">
+          <button class="arc-btn blue sm" data-act="next-tab">Ir a ${nextTab.label} \u2192</button>
+          <button class="arc-btn primary" data-act="start" data-gp-start>
+            ${l.mode === "teams" ? "\u{1F6E1}\uFE0F ELEGIR COLORES Y JUGAR" : "\u2694\uFE0F \xA1INICIAR BATALLA!"}
+          </button>
+        </div>
       </div>
     `;
     const dragZone = el.querySelector("#preview-drag");
@@ -4591,14 +5432,15 @@ var GameUI = class {
       this.draggingPreview = true;
       this.lastDragX = e.clientX;
     });
-    window.addEventListener("pointermove", (e) => {
-      if (!this.draggingPreview) return;
-      const dx = e.clientX - this.lastDragX;
-      this.lastDragX = e.clientX;
-      this.engine.lobbyPreviewYaw += dx * 0.012;
-    });
-    window.addEventListener("pointerup", () => {
-      this.draggingPreview = false;
+    el.querySelectorAll("[data-tab]").forEach(
+      (btn) => btn.addEventListener("click", () => {
+        this.clickSfx();
+        this.setLobbyTab(btn.getAttribute("data-tab"));
+      })
+    );
+    el.querySelector('[data-act="next-tab"]')?.addEventListener("click", () => {
+      this.clickSfx();
+      this.setLobbyTab(nextTab.id);
     });
     el.querySelector('[data-act="back"]')?.addEventListener("click", () => {
       this.clickSfx();
@@ -4610,8 +5452,7 @@ var GameUI = class {
     });
     el.querySelector('[data-act="start"]')?.addEventListener("click", () => {
       this.clickSfx();
-      savePreferences(this.engine.settings, this.engine.lobby);
-      this.engine.startMatch();
+      this.launchFromLobby();
     });
     el.querySelectorAll("[data-color]").forEach(
       (btn) => btn.addEventListener("click", () => {
@@ -4620,6 +5461,7 @@ var GameUI = class {
         this.engine.refreshLobbyPreview();
         savePreferences(this.engine.settings, l);
         this.renderLobby();
+        this.gpNav.onContentRerendered();
       })
     );
     el.querySelectorAll("[data-suit]").forEach(
@@ -4629,6 +5471,7 @@ var GameUI = class {
         this.engine.refreshLobbyPreview();
         savePreferences(this.engine.settings, l);
         this.renderLobby();
+        this.gpNav.onContentRerendered();
       })
     );
     el.querySelectorAll("[data-mode]").forEach(
@@ -4636,6 +5479,7 @@ var GameUI = class {
         this.clickSfx();
         l.mode = btn.getAttribute("data-mode");
         this.renderLobby();
+        this.gpNav.onContentRerendered();
       })
     );
     el.querySelectorAll("[data-teamsize]").forEach(
@@ -4643,6 +5487,7 @@ var GameUI = class {
         this.clickSfx();
         l.teamSize = Number(btn.getAttribute("data-teamsize"));
         this.renderLobby();
+        this.gpNav.onContentRerendered();
       })
     );
     el.querySelectorAll("[data-diff]").forEach(
@@ -4650,6 +5495,7 @@ var GameUI = class {
         this.clickSfx();
         l.botDifficulty = btn.getAttribute("data-diff");
         this.renderLobby();
+        this.gpNav.onContentRerendered();
       })
     );
     el.querySelectorAll("[data-localcount]").forEach(
@@ -4657,6 +5503,7 @@ var GameUI = class {
         this.clickSfx();
         l.localPlayerCount = Number(btn.getAttribute("data-localcount"));
         this.renderLobby();
+        this.gpNav.onContentRerendered();
       })
     );
     el.querySelectorAll("[data-arena]").forEach(
@@ -4664,6 +5511,7 @@ var GameUI = class {
         this.clickSfx();
         l.arena = btn.getAttribute("data-arena");
         this.renderLobby();
+        this.gpNav.onContentRerendered();
       })
     );
     el.querySelectorAll("[data-rule]").forEach((node) => {
@@ -4672,6 +5520,7 @@ var GameUI = class {
         node.addEventListener("input", () => {
           r.lives = Number(node.value);
           this.renderLobby();
+          this.gpNav.onContentRerendered();
         });
       } else {
         node.addEventListener("click", () => {
@@ -4684,6 +5533,7 @@ var GameUI = class {
           if (rule === "respawn") r.respawnMode = val;
           if (rule === "time") r.matchTimeSeconds = Number(val);
           this.renderLobby();
+          this.gpNav.onContentRerendered();
         });
       }
     });
@@ -4692,10 +5542,113 @@ var GameUI = class {
         this.clickSfx();
         r.lives = Math.max(1, Math.min(99, r.lives + Number(btn.getAttribute("data-lives-delta"))));
         this.renderLobby();
+        this.gpNav.onContentRerendered();
       })
     );
     this.root.innerHTML = "";
     this.root.appendChild(el);
+  }
+  renderTeamSelect() {
+    const draft = this.engine.teamDraft;
+    const cap1 = draft.captains.find((c) => c.team === 1);
+    const cap2 = draft.captains.find((c) => c.team === 2);
+    const c1Def = cap1?.color ? getColorDef(cap1.color) : null;
+    const c2Def = cap2?.color ? getColorDef(cap2.color) : null;
+    this.lastDraftSig = `${cap1?.color ?? "none"}|${cap1?.confirmed}|${cap2?.color ?? "none"}|${cap2?.confirmed}`;
+    const el = document.createElement("div");
+    el.className = "draft-screen";
+    el.innerHTML = `
+      <div style="width:min(880px,95vw);display:flex;align-items:center;justify-content:space-between;gap:12px;">
+        <button class="arc-btn red sm" data-act="back" data-gp-back>\u2190 Volver</button>
+        <div style="text-align:center;">
+          <div class="logo-badge" style="margin-bottom:4px;">SELECCI\xD3N DE CAPITANES</div>
+          <h2 class="arcade-panel-title" style="font-size:clamp(1.3rem,2.5vw,1.9rem);">Elige el Color de tu Equipo</h2>
+        </div>
+        <div class="hud-pill hud-timer" id="draft-timer">${Math.ceil(draft.timeRemaining)}s</div>
+      </div>
+
+      <div class="draft-captains">
+        <div class="draft-card" style="border-color:${c1Def ? c1Def.css : "var(--c-yellow)"};">
+          <div class="sec-title" style="margin:0;font-size:1.2rem;">\u{1F451} ${cap1?.label ?? "Equipo 1"}</div>
+          <div style="width:68px;height:68px;border-radius:50%;border:4px solid var(--c-ink);background:${c1Def ? c1Def.css : "#332a57"};box-shadow:0 4px 0 var(--c-ink);"></div>
+          <div style="font-weight:700;font-size:1rem;">
+            ${c1Def ? `Color elegido: <b style="color:${c1Def.css}">${c1Def.name}</b>` : "Esperando tu elecci\xF3n..."}
+          </div>
+          <div style="font-size:0.82rem;color:#cbd5e1;">
+            Todos tus aliados usar\xE1n este color (conservando su disfraz).
+          </div>
+        </div>
+
+        <div class="draft-card" style="border-color:${c2Def ? c2Def.css : "rgba(255,255,255,0.2)"};">
+          <div class="sec-title" style="margin:0;font-size:1.2rem;">\u{1F916} ${cap2?.label ?? "Equipo 2"}</div>
+          <div style="width:68px;height:68px;border-radius:50%;border:4px solid var(--c-ink);background:${c2Def ? c2Def.css : "#332a57"};box-shadow:0 4px 0 var(--c-ink);"></div>
+          <div style="font-weight:700;font-size:1rem;">
+            ${c2Def ? `Bloque\xF3: <b style="color:${c2Def.css}">${c2Def.name}</b> \u{1F512}` : "Eligiendo color rival..."}
+          </div>
+          <div style="font-size:0.82rem;color:#cbd5e1;">
+            Los colores elegidos se bloquean al instante para evitar solapamientos.
+          </div>
+        </div>
+      </div>
+
+      <div class="draft-swatches">
+        ${PLAYER_COLORS.map((c) => {
+      const lockedByOther = cap2?.color === c.id;
+      const selectedByMe = cap1?.color === c.id;
+      return `
+            <button
+              class="draft-color-btn ${selectedByMe ? "selected" : ""} ${lockedByOther ? "locked-other" : ""}"
+              data-draft-color="${c.id}"
+              style="background:${c.css};"
+              ${lockedByOther ? "disabled" : ""}
+              ${selectedByMe || !cap1?.color && !lockedByOther && c.id === "blue" ? "data-gp-default" : ""}
+            >
+              ${c.name}
+              <span class="draft-lock-tag">
+                ${selectedByMe ? "\u2713 TU EQUIPO" : lockedByOther ? "\u{1F512} BLOQUEADO (RIVAL)" : "DISPONIBLE"}
+              </span>
+            </button>
+          `;
+    }).join("")}
+      </div>
+
+      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;justify-content:center;">
+        <button class="arc-btn primary" data-act="confirm-draft" data-gp-start>
+          ${cap1?.color ? "\u2705 Confirmar Color e Iniciar Batalla" : "\u{1F3B2} Elegir Autom\xE1tico e Iniciar"}
+        </button>
+      </div>
+    `;
+    el.querySelector('[data-act="back"]')?.addEventListener("click", () => {
+      this.clickSfx();
+      this.engine.setScreen("lobby");
+    });
+    el.querySelectorAll("[data-draft-color]").forEach(
+      (btn) => btn.addEventListener("click", () => {
+        const col = btn.getAttribute("data-draft-color");
+        this.engine.pickTeamCaptainColor(1, col);
+      })
+    );
+    el.querySelector('[data-act="confirm-draft"]')?.addEventListener("click", () => {
+      this.clickSfx();
+      this.engine.confirmTeamCaptainPick(1);
+    });
+    this.root.innerHTML = "";
+    this.root.appendChild(el);
+    this.draftTimerEl = el.querySelector("#draft-timer");
+    this.gpNav.onContentRerendered();
+  }
+  updateTeamDraftView(draft) {
+    if (this.engine.screen !== "team_select") return;
+    const cap1 = draft.captains.find((c) => c.team === 1);
+    const cap2 = draft.captains.find((c) => c.team === 2);
+    const sig = `${cap1?.color ?? "none"}|${cap1?.confirmed}|${cap2?.color ?? "none"}|${cap2?.confirmed}`;
+    if (sig !== this.lastDraftSig) {
+      this.renderTeamSelect();
+      return;
+    }
+    if (this.draftTimerEl) {
+      this.draftTimerEl.textContent = `${Math.ceil(draft.timeRemaining)}s`;
+    }
   }
   renderSettings() {
     const s = this.engine.settings;
@@ -4705,12 +5658,12 @@ var GameUI = class {
       <div class="arcade-panel">
         <div class="arcade-panel-header">
           <h2 class="arcade-panel-title">Configuraci\xF3n General</h2>
-          <button class="arc-btn red sm" data-act="close">\u2715</button>
+          <button class="arc-btn red sm" data-act="close" data-gp-back>\u2715</button>
         </div>
         <div class="arcade-panel-body">
           <div class="setting-row">
             <span>Sensibilidad Rat\xF3n (${s.mouseSensitivity.toFixed(1)}x)</span>
-            <input type="range" min="0.2" max="2.5" step="0.1" value="${s.mouseSensitivity}" data-set="mouse" />
+            <input type="range" min="0.2" max="2.5" step="0.1" value="${s.mouseSensitivity}" data-set="mouse" data-gp-default />
           </div>
           <div class="setting-row">
             <span>Sensibilidad Mando (${s.gamepadSensitivity.toFixed(1)}x)</span>
@@ -4741,8 +5694,11 @@ var GameUI = class {
             </div>
           </div>
           <div class="setting-row">
-            <span>Pantalla Completa</span>
-            <button class="arc-btn blue sm" data-act="fullscreen">Alternar Pantalla Completa</button>
+            <span>Pantalla Completa y Permisos</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="arc-btn blue sm" data-act="fullscreen">Pantalla Completa</button>
+              <button class="arc-btn sm" style="background:#334155;" data-act="permissions">\u{1F512} Permisos</button>
+            </div>
           </div>
         </div>
         <div class="arcade-panel-footer">
@@ -4767,10 +5723,16 @@ var GameUI = class {
         });
       }
     });
+    el.querySelector('[data-act="permissions"]')?.addEventListener("click", () => {
+      this.clickSfx();
+      this.showPermissionsModal = true;
+      this.renderScreen(this.engine.screen);
+    });
     el.querySelector('[data-set="invertY"]')?.addEventListener("click", () => {
       this.clickSfx();
       s.invertY = !s.invertY;
       this.renderSettings();
+      this.gpNav.onContentRerendered();
     });
     el.querySelectorAll("[data-qual]").forEach(
       (b) => b.addEventListener("click", () => {
@@ -4778,6 +5740,7 @@ var GameUI = class {
         s.graphicsQuality = b.getAttribute("data-qual");
         this.engine.applyGraphicsQuality();
         this.renderSettings();
+        this.gpNav.onContentRerendered();
       })
     );
     el.querySelectorAll("input[data-set]").forEach(
@@ -4790,6 +5753,14 @@ var GameUI = class {
         if (key === "music") s.musicVolume = val;
         if (key === "sfx") s.sfxVolume = val;
         this.engine.audio.updateSettings(s);
+        const label = inp.previousElementSibling;
+        if (label) {
+          if (key === "mouse") label.textContent = `Sensibilidad Rat\xF3n (${s.mouseSensitivity.toFixed(1)}x)`;
+          if (key === "gp") label.textContent = `Sensibilidad Mando (${s.gamepadSensitivity.toFixed(1)}x)`;
+          if (key === "master") label.textContent = `Volumen Maestro (${Math.round(s.masterVolume * 100)}%)`;
+          if (key === "music") label.textContent = `Volumen M\xFAsica (${Math.round(s.musicVolume * 100)}%)`;
+          if (key === "sfx") label.textContent = `Volumen Efectos SFX (${Math.round(s.sfxVolume * 100)}%)`;
+        }
       })
     );
     this.root.innerHTML = "";
@@ -4802,30 +5773,33 @@ var GameUI = class {
       <div class="arcade-panel">
         <div class="arcade-panel-header">
           <h2 class="arcade-panel-title">Controles del Juego</h2>
-          <button class="arc-btn red sm" data-act="close">\u2715</button>
+          <button class="arc-btn red sm" data-act="close" data-gp-back>\u2715</button>
         </div>
         <div class="arcade-panel-body">
           <div class="sec-title">Teclado y Rat\xF3n (PC)</div>
           <div class="rules-grid">
             <div class="rule-item"><span class="rule-label">WASD</span><span>Moverse</span></div>
             <div class="rule-item"><span class="rule-label">Rat\xF3n</span><span>C\xE1mara en 1\xAA Persona</span></div>
-            <div class="rule-item"><span class="rule-label">Espacio</span><span>Saltar / Levantarse (Noqueo)</span></div>
+            <div class="rule-item"><span class="rule-label">Espacio</span><span>Saltar / Revivir / Levantarse (Noqueo)</span></div>
             <div class="rule-item"><span class="rule-label">Shift / Ctrl o C</span><span>Correr / Agacharse</span></div>
             <div class="rule-item"><span class="rule-label">Clic Izquierdo</span><span>Golpear / Disparar / Lanzar rival</span></div>
             <div class="rule-item"><span class="rule-label">Clic Derecho</span><span>Agarrar rival / Golpe cargado</span></div>
             <div class="rule-item"><span class="rule-label">Tecla E / Tecla G</span><span>Recoger arma / Lanzar arma</span></div>
+            <div class="rule-item"><span class="rule-label">Tecla L</span><span>Bloquear / Desbloquear Rat\xF3n</span></div>
             <div class="rule-item"><span class="rule-label">Tab / ESC</span><span>Puntuaciones / Pausa</span></div>
           </div>
-          <div class="sec-title">Mandos / Gamepads (Multijugador Local 2-4 Jugadores)</div>
+          <div class="sec-title">Mandos / Gamepads (Men\xFAs y Partida 1-4 Jugadores)</div>
           <div class="rules-grid">
-            <div class="rule-item"><span class="rule-label">Stick Izq / Der</span><span>Moverse / Girar c\xE1mara</span></div>
+            <div class="rule-item"><span class="rule-label">Stick Izq / D-Pad</span><span>Moverse / Navegar men\xFAs</span></div>
+            <div class="rule-item"><span class="rule-label">Stick Derecho</span><span>Girar c\xE1mara / Rotar personaje</span></div>
             <div class="rule-item"><span class="rule-label">R2 / L2</span><span>Atacar-Disparar / Agarrar</span></div>
-            <div class="rule-item"><span class="rule-label">A / B / X / Y</span><span>Saltar / Agachar / Recoger / Lanzar</span></div>
-            <div class="rule-item"><span class="rule-label">Start</span><span>Men\xFA de Pausa</span></div>
+            <div class="rule-item"><span class="rule-label">A / B / X / Y</span><span>Saltar-Revivir / Agachar / Recoger / Lanzar</span></div>
+            <div class="rule-item"><span class="rule-label">LB / RB</span><span>Cambiar de vista en Lobby</span></div>
+            <div class="rule-item"><span class="rule-label">Select / Start</span><span>Bloquear Rat\xF3n / Pausa</span></div>
           </div>
         </div>
         <div class="arcade-panel-footer">
-          <button class="arc-btn primary sm" data-act="close">\xA1Entendido!</button>
+          <button class="arc-btn primary sm" data-act="close" data-gp-default>\xA1Entendido!</button>
         </div>
       </div>
     `;
@@ -4856,7 +5830,7 @@ var GameUI = class {
                   <div class="rule-item"><span class="rule-label">Muerte Instant\xE1nea</span><b>${r.instantDeath ? "ON" : "OFF"}</b></div>
                   <div class="rule-item"><span class="rule-label">Reaparici\xF3n</span><b>${r.respawnMode === "manual" ? "Manual" : "Autom\xE1tica"}</b></div>
                 </div>
-                <button class="arc-btn blue sm" data-act="toggle-rules">\u2190 Volver a Pausa</button>` : `<button class="arc-btn primary" data-act="resume">Reanudar</button>
+                <button class="arc-btn blue sm" data-act="toggle-rules" data-gp-back data-gp-default>\u2190 Volver a Pausa</button>` : `<button class="arc-btn primary" data-act="resume" data-gp-default data-gp-back data-gp-start>Reanudar</button>
                 <button class="arc-btn blue" data-act="restart">Reiniciar Partida</button>
                 <button class="arc-btn yellow" data-act="settings">Configuraci\xF3n General</button>
                 <button class="arc-btn purple" data-act="toggle-rules">Reglas Activas</button>
@@ -4880,6 +5854,7 @@ var GameUI = class {
       this.clickSfx();
       this.showActiveRulesModal = !this.showActiveRulesModal;
       this.renderPauseMenu();
+      this.gpNav.onContentRerendered();
     });
     el.querySelector('[data-act="quit"]')?.addEventListener("click", () => {
       this.clickSfx();
@@ -4925,14 +5900,14 @@ var GameUI = class {
           </table>
         </div>
         <div class="arcade-panel-footer" style="justify-content:center;">
-          <button class="arc-btn primary" data-act="rematch">Revancha</button>
-          <button class="arc-btn blue" data-act="menu">Volver al Men\xFA</button>
+          <button class="arc-btn primary" data-act="rematch" data-gp-default data-gp-start>Revancha</button>
+          <button class="arc-btn blue" data-act="menu" data-gp-back>Volver al Men\xFA</button>
         </div>
       </div>
     `;
     el.querySelector('[data-act="rematch"]')?.addEventListener("click", () => {
       this.clickSfx();
-      this.engine.startMatch();
+      this.launchFromLobby();
     });
     el.querySelector('[data-act="menu"]')?.addEventListener("click", () => {
       this.clickSfx();
@@ -4940,139 +5915,254 @@ var GameUI = class {
     });
     this.root.appendChild(el);
   }
+  /**
+   * Builds a persistent HUD DOM skeleton ONCE per match.
+   * Listeners stay attached across frames so buttons like "Revivir", "Pausa" and
+   * "Bloquear/Desbloquear Ratón" always respond reliably on the very first click.
+   */
   renderPlayingHud() {
     const hud = document.createElement("div");
     hud.className = "hud-root";
-    this.hudContainer = hud;
-    this.root.appendChild(hud);
-  }
-  updateHud(snap) {
-    if (!this.hudContainer || this.engine.screen !== "playing") return;
-    const unlimited = this.engine.lobby.rules.matchTimeSeconds === 0 || this.engine.lobby.mode === "tutorial";
-    const splitOverlay = snap.localSplitCount === 2 ? `<div class="split-grid-2"><div class="split-line-v"></div></div>` : snap.localSplitCount > 2 ? `<div class="split-grid-2"><div class="split-line-v"></div><div class="split-line-h"></div></div>` : "";
-    const dmgRot = snap.damageIndicatorAngle !== null ? snap.damageIndicatorAngle * 180 / Math.PI : 0;
-    let centerOverlays = "";
-    if (!snap.isDead && !snap.isKnockedOut && snap.localSplitCount === 1) {
-      const chClasses = `crosshair ${snap.targetingEnemy ? "target" : ""} ${snap.hitMarkerAlpha > 0.15 ? "hit" : ""}`;
-      centerOverlays += `<div class="${chClasses}"></div>`;
-      if (snap.chargeRatio > 0.05) {
-        const ringScale = (0.72 + snap.chargeRatio * 0.62).toFixed(2);
-        centerOverlays += `<div class="charge-ring" style="opacity:${(0.35 + snap.chargeRatio * 0.65).toFixed(2)};transform:translate(-50%,-50%) scale(${ringScale});"></div>`;
-      }
-      if (snap.damageIndicatorAlpha > 0.05) {
-        centerOverlays += `<div class="dmg-ring" style="opacity:${snap.damageIndicatorAlpha.toFixed(2)};transform:rotate(${dmgRot.toFixed(0)}deg);"></div>`;
-      }
-      if (!snap.pointerLocked && this.engine.lobby.mode !== "local" && !window.matchMedia("(pointer: coarse)").matches) {
-        centerOverlays += `<div class="pointer-hint" data-act="lock">Haz clic para controlar la c\xE1mara \u2022 ESC: Pausa</div>`;
-      }
-      if (snap.grabbingName) {
-        centerOverlays += `<div class="prompt-banner">\u{1F4AA} Agarrando a ${snap.grabbingName} \u2014 \xA1Clic Izq. para LANZAR!</div>`;
-      } else if (snap.pickupPrompt) {
-        centerOverlays += `<div class="prompt-banner">${snap.pickupPrompt}</div>`;
-      }
-    }
-    if (this.engine.lobby.mode === "tutorial") {
-      centerOverlays += `
-        <div class="tutorial-box">
-          <div style="font-size:0.92rem;font-weight:700;color:#fef08a;">
-            ${snap.tutorialDone ? "\u{1F389} \xA1Tutorial Completado! Ya dominas Epic Crazy Arms Battles." : snap.tutorialText}
-          </div>
-          <button class="arc-btn red sm" data-act="skip-tut">${snap.tutorialDone ? "Finalizar" : "Omitir"}</button>
-        </div>
-      `;
-    }
-    if (snap.isKnockedOut) {
-      const birdsStr = "\u{1F424}".repeat(Math.max(1, snap.koBirds));
-      centerOverlays += `
-        <div class="ko-overlay">
-          <div class="ko-title">\xA1NOQUEADO! ${birdsStr} \u2014 ${snap.koTimer.toFixed(1)}s</div>
-          <div class="ko-bar-track">
-            <div class="ko-bar-fill ${snap.koFalseHopeShake ? "shake" : ""}" style="width:${Math.min(100, snap.koReviveProgress).toFixed(1)}%"></div>
-          </div>
-          ${snap.koShowHelp ? `<div class="ko-help">\xA1Presiona botones r\xE1pidamente para levantarte!</div>` : ""}
-        </div>
-      `;
-    }
-    if (snap.isDead) {
-      centerOverlays += `
-        <div class="death-overlay">
-          <h2 class="death-title">Has muerto! \u2620</h2>
-          ${snap.canRevive ? `<button class="arc-btn primary" data-act="revive">Revivir (${snap.lives} vidas)</button>` : snap.lives > 0 ? `<div class="hud-pill">Reapareciendo en ${snap.autoRespawnTimer.toFixed(1)}s...</div>` : `<div class="hud-pill" style="color:#fb7185;">Sin vidas restantes \u2014 Esperando fin de partida</div>`}
-        </div>
-      `;
-    }
-    if (this.engine.scoreboardOpen) {
-      centerOverlays += `
-        <div class="arcade-overlay" style="background:rgba(15,12,28,0.55);pointer-events:none;">
-          <div class="arcade-panel" style="width:min(620px,92vw);">
-            <div class="arcade-panel-header"><h2 class="arcade-panel-title">Tabla de Puntuaciones</h2></div>
-            <div class="arcade-panel-body">
-              <table class="score-table">
-                <thead><tr><th>Jugador</th><th>Elim.</th><th>Noqueos</th><th>Vidas</th></tr></thead>
-                <tbody>
-                  ${snap.scoreboard.map(
-        (s) => `<tr><td><b>${s.name}</b></td><td>${s.eliminations}</td><td>${s.knockoutsCaused}</td><td>${s.livesRemaining}</td></tr>`
-      ).join("")}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      `;
-    }
-    this.hudContainer.innerHTML = `
-      ${splitOverlay}
+    hud.innerHTML = `
+      <div data-ref="splitOverlay"></div>
+
       <div class="hud-top-bar">
-        <div style="display:flex;gap:8px;align-items:center;">
-          <button class="arc-btn sm interactive" data-act="pause" style="min-height:38px;padding:6px 12px;">\u23F8</button>
-          <div class="hud-pill">\u2764\uFE0F Vidas: <span style="color:var(--c-yellow)">${snap.lives}</span></div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button class="arc-btn sm interactive" data-act="pause" style="min-height:38px;padding:6px 12px;" title="Pausa (ESC / Start)">\u23F8</button>
+          <div class="hud-pill">\u2764\uFE0F Vidas: <span data-ref="livesVal" style="color:var(--c-yellow)">0</span></div>
+          <button
+            class="lock-toggle-btn unlocked"
+            data-act="toggle-lock"
+            data-ref="lockBtn"
+            title="Alterna el bloqueo del rat\xF3n para controlar la c\xE1mara o liberar el cursor (Tecla L o bot\xF3n Select en mando)"
+          >\u{1F513} Rat\xF3n Libre [L / Select]</button>
         </div>
-        <div class="hud-pill hud-timer" style="${snap.suddenDeath ? "color:#ff4d5e;border-color:#ff4d5e;" : ""}">
-          ${snap.suddenDeath ? "\u26A1 MUERTE S\xDABITA" : formatTimer(snap.timerSeconds, unlimited)}
+        <div class="hud-pill hud-timer" data-ref="timerPill">00:00</div>
+        <div class="hud-killfeed" data-ref="killfeed"></div>
+      </div>
+
+      <div class="crosshair" data-ref="crosshair" style="display:none;"></div>
+      <div class="charge-ring" data-ref="chargeRing" style="display:none;"></div>
+      <div class="dmg-ring" data-ref="dmgRing" style="opacity:0;"></div>
+      <div class="pointer-hint" data-act="lock" data-ref="pointerHint" style="display:none;">
+        \u{1F5B1}\uFE0F Haz clic o pulsa [L] / [Select] para bloquear el rat\xF3n \u2022 ESC: Pausa
+      </div>
+      <div class="prompt-banner" data-ref="promptBanner" style="display:none;"></div>
+
+      <div class="tutorial-box" data-ref="tutorialBox" style="display:none;">
+        <div data-ref="tutorialText" style="font-size:0.92rem;font-weight:700;color:#fef08a;"></div>
+        <button class="arc-btn red sm" data-act="skip-tut" data-ref="tutorialSkipBtn">Omitir</button>
+      </div>
+
+      <div class="ko-overlay" data-ref="koOverlay" style="display:none;">
+        <div class="ko-title" data-ref="koTitle">\xA1NOQUEADO!</div>
+        <div class="ko-bar-track">
+          <div class="ko-bar-fill" data-ref="koBarFill" style="width:0%"></div>
         </div>
-        <div class="hud-killfeed">
-          ${snap.killfeed.map((k) => `<div class="kf-item" style="border-left-color:${k.color}">${k.text}</div>`).join("")}
+        <div class="ko-help" data-ref="koHelp" style="display:none;">\xA1Presiona botones r\xE1pidamente para levantarte!</div>
+      </div>
+
+      <div class="death-overlay" data-ref="deathOverlay" style="display:none;">
+        <h2 class="death-title">Has muerto! \u2620</h2>
+        <button class="arc-btn primary" data-act="revive" data-ref="reviveBtn" style="display:none;">Revivir</button>
+        <div class="hud-pill" data-ref="deathAutoPill" style="display:none;">Reapareciendo...</div>
+        <div class="hud-pill" data-ref="deathNoLivesPill" style="display:none;color:#fb7185;">Sin vidas restantes \u2014 Esperando fin de partida</div>
+      </div>
+
+      <div class="arcade-overlay" data-ref="scoreboardOverlay" style="display:none;background:rgba(15,12,28,0.55);pointer-events:none;">
+        <div class="arcade-panel" style="width:min(620px,92vw);">
+          <div class="arcade-panel-header"><h2 class="arcade-panel-title">Tabla de Puntuaciones</h2></div>
+          <div class="arcade-panel-body">
+            <table class="score-table">
+              <thead><tr><th>Jugador</th><th>Elim.</th><th>Noqueos</th><th>Vidas</th></tr></thead>
+              <tbody data-ref="scoreboardBody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
 
-      ${centerOverlays}
-
       <div class="hud-bottom-left">
         <div class="bar-wrap">
-          <div class="bar-head"><span>SALUD</span><span>${snap.health}/${snap.maxHealth}</span></div>
-          <div class="bar-track"><div class="bar-fill hp ${snap.health < 30 ? "low" : ""}" style="width:${snap.health / snap.maxHealth * 100}%"></div></div>
+          <div class="bar-head"><span>SALUD</span><span data-ref="hpText">100/100</span></div>
+          <div class="bar-track"><div class="bar-fill hp" data-ref="hpFill" style="width:100%"></div></div>
         </div>
         <div class="bar-wrap">
-          <div class="bar-head"><span>ATURDIMIENTO ${snap.koBirds > 0 ? "\u{1F424}".repeat(snap.koBirds) : ""}</span><span>${snap.stun}%</span></div>
-          <div class="bar-track"><div class="bar-fill stun" style="width:${snap.stun / snap.maxStun * 100}%"></div></div>
+          <div class="bar-head"><span data-ref="stunLabel">ATURDIMIENTO</span><span data-ref="stunText">0%</span></div>
+          <div class="bar-track"><div class="bar-fill stun" data-ref="stunFill" style="width:0%"></div></div>
         </div>
       </div>
 
       <div class="hud-bottom-right">
         <div class="weapon-card">
-          <div class="weapon-name">${snap.weaponName}</div>
-          <div class="weapon-meta">
-            ${snap.weaponCategory === "ranged" ? `Munici\xF3n: ${snap.ammo} / ${snap.maxAmmo} \u2022 [G] Lanzar` : snap.weaponCategory === "melee" ? `Arma Blanca (Noqueo) \u2022 [G] Lanzar` : `Clic Izq: Pu\xF1o \u2022 Clic Der: Agarre / Cargado`}
-          </div>
+          <div class="weapon-name" data-ref="weaponName">Pu\xF1os El\xE1sticos</div>
+          <div class="weapon-meta" data-ref="weaponMeta">Clic Izq: Pu\xF1o \u2022 Clic Der: Agarre / Cargado</div>
         </div>
       </div>
     `;
-    this.hudContainer.querySelector('[data-act="pause"]')?.addEventListener("click", () => {
+    const q = (ref) => hud.querySelector(`[data-ref="${ref}"]`);
+    this.hudRefs = {
+      splitOverlay: q("splitOverlay"),
+      livesVal: q("livesVal"),
+      lockBtn: q("lockBtn"),
+      timerPill: q("timerPill"),
+      killfeed: q("killfeed"),
+      crosshair: q("crosshair"),
+      chargeRing: q("chargeRing"),
+      dmgRing: q("dmgRing"),
+      pointerHint: q("pointerHint"),
+      promptBanner: q("promptBanner"),
+      tutorialBox: q("tutorialBox"),
+      tutorialText: q("tutorialText"),
+      tutorialSkipBtn: q("tutorialSkipBtn"),
+      koOverlay: q("koOverlay"),
+      koTitle: q("koTitle"),
+      koBarFill: q("koBarFill"),
+      koHelp: q("koHelp"),
+      deathOverlay: q("deathOverlay"),
+      reviveBtn: q("reviveBtn"),
+      deathAutoPill: q("deathAutoPill"),
+      deathNoLivesPill: q("deathNoLivesPill"),
+      scoreboardOverlay: q("scoreboardOverlay"),
+      scoreboardBody: q("scoreboardBody"),
+      hpText: q("hpText"),
+      hpFill: q("hpFill"),
+      stunLabel: q("stunLabel"),
+      stunText: q("stunText"),
+      stunFill: q("stunFill"),
+      weaponName: q("weaponName"),
+      weaponMeta: q("weaponMeta")
+    };
+    hud.querySelector('[data-act="pause"]')?.addEventListener("click", () => {
       this.clickSfx();
       this.engine.pauseGame();
     });
-    this.hudContainer.querySelector('[data-act="revive"]')?.addEventListener("click", () => {
+    hud.querySelector('[data-act="toggle-lock"]')?.addEventListener("click", () => {
       this.clickSfx();
-      this.engine.manualRevivePlayer();
+      this.engine.togglePointerLock();
     });
-    this.hudContainer.querySelector('[data-act="skip-tut"]')?.addEventListener("click", () => {
+    hud.querySelector('[data-act="revive"]')?.addEventListener("click", () => {
+      this.clickSfx();
+      this.engine.manualRevivePlayer(0);
+    });
+    hud.querySelector('[data-act="skip-tut"]')?.addEventListener("click", () => {
       this.clickSfx();
       this.engine.skipTutorial();
     });
-    this.hudContainer.querySelector('[data-act="lock"]')?.addEventListener("click", () => {
+    hud.querySelector('[data-act="lock"]')?.addEventListener("click", () => {
       this.engine.audio.unlock();
       this.engine.requestPointerLock();
     });
+    this.hudContainer = hud;
+    this.root.appendChild(hud);
+  }
+  updateHud(snap) {
+    if (!this.hudContainer || !this.hudRefs || this.engine.screen !== "playing") return;
+    const r = this.hudRefs;
+    const unlimited = this.engine.lobby.rules.matchTimeSeconds === 0 || this.engine.lobby.mode === "tutorial";
+    const isTouch = window.matchMedia("(pointer: coarse)").matches;
+    if (snap.localSplitCount !== this.lastSplitCount) {
+      this.lastSplitCount = snap.localSplitCount;
+      r.splitOverlay.innerHTML = snap.localSplitCount === 2 ? `<div class="split-grid-2"><div class="split-line-v"></div></div>` : snap.localSplitCount > 2 ? `<div class="split-grid-2"><div class="split-line-v"></div><div class="split-line-h"></div></div>` : "";
+    }
+    r.livesVal.textContent = String(snap.lives);
+    const showLockControl = this.engine.lobby.mode !== "local" && !isTouch;
+    r.lockBtn.style.display = showLockControl ? "inline-flex" : "none";
+    if (showLockControl) {
+      r.lockBtn.className = `lock-toggle-btn ${snap.pointerLocked ? "locked" : "unlocked"}`;
+      r.lockBtn.textContent = snap.pointerLocked ? "\u{1F512} Rat\xF3n Bloqueado [L / Select]" : "\u{1F513} Rat\xF3n Libre [L / Select]";
+    }
+    r.timerPill.textContent = snap.suddenDeath ? "\u26A1 MUERTE S\xDABITA" : formatTimer(snap.timerSeconds, unlimited);
+    r.timerPill.style.color = snap.suddenDeath ? "#ff4d5e" : "";
+    r.timerPill.style.borderColor = snap.suddenDeath ? "#ff4d5e" : "";
+    const kfSig = snap.killfeed.map((k) => k.id).join(",");
+    if (kfSig !== this.lastKillfeedSig) {
+      this.lastKillfeedSig = kfSig;
+      r.killfeed.innerHTML = snap.killfeed.map((k) => `<div class="kf-item" style="border-left-color:${k.color}">${k.text}</div>`).join("");
+    }
+    const showAliveCenter = !snap.isDead && !snap.isKnockedOut && snap.localSplitCount === 1;
+    r.crosshair.style.display = showAliveCenter ? "block" : "none";
+    if (showAliveCenter) {
+      r.crosshair.className = `crosshair ${snap.targetingEnemy ? "target" : ""} ${snap.hitMarkerAlpha > 0.15 ? "hit" : ""}`;
+    }
+    if (showAliveCenter && snap.chargeRatio > 0.05) {
+      const ringScale = (0.72 + snap.chargeRatio * 0.62).toFixed(2);
+      r.chargeRing.style.display = "block";
+      r.chargeRing.style.opacity = (0.35 + snap.chargeRatio * 0.65).toFixed(2);
+      r.chargeRing.style.transform = `translate(-50%,-50%) scale(${ringScale})`;
+    } else {
+      r.chargeRing.style.display = "none";
+    }
+    if (showAliveCenter && snap.damageIndicatorAlpha > 0.05) {
+      const dmgRot = snap.damageIndicatorAngle !== null ? snap.damageIndicatorAngle * 180 / Math.PI : 0;
+      r.dmgRing.style.opacity = snap.damageIndicatorAlpha.toFixed(2);
+      r.dmgRing.style.transform = `rotate(${dmgRot.toFixed(0)}deg)`;
+    } else {
+      r.dmgRing.style.opacity = "0";
+    }
+    const showPointerHint = showAliveCenter && !snap.pointerLocked && showLockControl;
+    r.pointerHint.style.display = showPointerHint ? "block" : "none";
+    if (showAliveCenter && snap.grabbingName) {
+      r.promptBanner.style.display = "block";
+      r.promptBanner.textContent = `\u{1F4AA} Agarrando a ${snap.grabbingName} \u2014 \xA1Clic Izq. para LANZAR!`;
+    } else if (showAliveCenter && snap.pickupPrompt) {
+      r.promptBanner.style.display = "block";
+      r.promptBanner.textContent = snap.pickupPrompt;
+    } else {
+      r.promptBanner.style.display = "none";
+    }
+    if (this.engine.lobby.mode === "tutorial") {
+      r.tutorialBox.style.display = "flex";
+      r.tutorialText.textContent = snap.tutorialDone ? "\u{1F389} \xA1Tutorial Completado! Ya dominas Epic Crazy Arms Battles." : snap.tutorialText;
+      r.tutorialSkipBtn.textContent = snap.tutorialDone ? "Finalizar" : "Omitir";
+    } else {
+      r.tutorialBox.style.display = "none";
+    }
+    if (snap.isKnockedOut) {
+      const birdsStr = "\u{1F424}".repeat(Math.max(1, snap.koBirds));
+      r.koOverlay.style.display = "block";
+      r.koTitle.textContent = `\xA1NOQUEADO! ${birdsStr} \u2014 ${snap.koTimer.toFixed(1)}s`;
+      r.koBarFill.className = `ko-bar-fill ${snap.koFalseHopeShake ? "shake" : ""}`;
+      r.koBarFill.style.width = `${Math.min(100, snap.koReviveProgress).toFixed(1)}%`;
+      r.koHelp.style.display = snap.koShowHelp ? "block" : "none";
+    } else {
+      r.koOverlay.style.display = "none";
+    }
+    if (snap.isDead) {
+      r.deathOverlay.style.display = "flex";
+      if (snap.canRevive) {
+        r.reviveBtn.style.display = "inline-flex";
+        r.reviveBtn.textContent = `Revivir (${snap.lives} vidas) \u2022 [Espacio / A]`;
+        r.deathAutoPill.style.display = "none";
+        r.deathNoLivesPill.style.display = "none";
+      } else if (snap.lives > 0) {
+        r.reviveBtn.style.display = "none";
+        r.deathAutoPill.style.display = "inline-flex";
+        r.deathAutoPill.textContent = `Reapareciendo en ${snap.autoRespawnTimer.toFixed(1)}s...`;
+        r.deathNoLivesPill.style.display = "none";
+      } else {
+        r.reviveBtn.style.display = "none";
+        r.deathAutoPill.style.display = "none";
+        r.deathNoLivesPill.style.display = "inline-flex";
+      }
+    } else {
+      r.deathOverlay.style.display = "none";
+    }
+    if (this.engine.scoreboardOpen) {
+      r.scoreboardOverlay.style.display = "flex";
+      r.scoreboardBody.innerHTML = snap.scoreboard.map(
+        (s) => `<tr><td><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${getColorDef(s.colorId).css};margin-right:6px;"></span><b>${s.name}</b></td><td>${s.eliminations}</td><td>${s.knockoutsCaused}</td><td>${s.livesRemaining}</td></tr>`
+      ).join("");
+    } else {
+      r.scoreboardOverlay.style.display = "none";
+    }
+    r.hpText.textContent = `${snap.health}/${snap.maxHealth}`;
+    r.hpFill.className = `bar-fill hp ${snap.health < 30 ? "low" : ""}`;
+    r.hpFill.style.width = `${snap.health / snap.maxHealth * 100}%`;
+    r.stunLabel.textContent = `ATURDIMIENTO ${snap.koBirds > 0 ? "\u{1F424}".repeat(snap.koBirds) : ""}`;
+    r.stunText.textContent = `${snap.stun}%`;
+    r.stunFill.style.width = `${snap.stun / snap.maxStun * 100}%`;
+    r.weaponName.textContent = snap.weaponName;
+    r.weaponMeta.textContent = snap.weaponCategory === "ranged" ? `Munici\xF3n: ${snap.ammo} / ${snap.maxAmmo} \u2022 [G] Lanzar` : snap.weaponCategory === "melee" ? `Arma Blanca (Noqueo) \u2022 [G] Lanzar` : `Clic Izq: Pu\xF1o \u2022 Clic Der: Agarre / Cargado`;
   }
 };
 
@@ -5082,18 +6172,23 @@ async function bootstrap() {
   const uiRoot = document.getElementById("ui-root");
   if (!canvas || !uiRoot) return;
   const settings = { ...DEFAULT_SETTINGS };
-  const lobby = { ...DEFAULT_LOBBY, rules: { ...DEFAULT_LOBBY.rules } };
+  const lobby = {
+    ...DEFAULT_LOBBY,
+    teamColors: { ...DEFAULT_LOBBY.teamColors },
+    rules: { ...DEFAULT_LOBBY.rules }
+  };
   const audio = new AudioManager(settings);
   const engine = new GameEngine(canvas, settings, lobby, audio);
   const ui = new GameUI(uiRoot, engine);
   void loadPreferences().then((prefs) => {
     Object.assign(engine.settings, prefs.settings);
     Object.assign(engine.lobby, prefs.lobby);
+    Object.assign(engine.lobby.teamColors, prefs.lobby.teamColors);
     Object.assign(engine.lobby.rules, prefs.lobby.rules);
     audio.updateSettings(engine.settings);
     engine.applyGraphicsQuality();
     engine.refreshLobbyPreview();
-    if (engine.screen === "lobby" || engine.screen === "settings") {
+    if (engine.screen === "title" || engine.screen === "lobby" || engine.screen === "settings") {
       ui.renderScreen(engine.screen);
     }
   });
@@ -5139,8 +6234,10 @@ async function bootstrap() {
     timer.update(time);
     const dt = Math.min(0.05, timer.getDelta());
     engine.step(dt);
+    ui.updateGamepadNav(dt);
     engine.render();
   };
   requestAnimationFrame(loop);
 }
 void bootstrap();
+//# sourceMappingURL=bundle.js.map
